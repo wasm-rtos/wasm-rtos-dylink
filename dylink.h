@@ -24,13 +24,13 @@ extern "C" {
 typedef struct Dylink Dylink;
 
 /*
- * Finds a library the program needs (a dylink.0 "needed" name), loaded. The
- * process then owns it, or, with a DylinkRelease, borrows it until it gives
- * it back.
+ * Finds a library the program needs (a dylink.0 "needed" name), loaded:
+ * a module the finder keeps (one of the engine's, shared by processes, that
+ * tells it when its last instance goes: wm_module_on_unused), or one it
+ * loads in store for this process alone (wm_module_load_in), freed with it.
+ * The process never frees a module.
  */
-typedef WmResult (*DylinkFind)(void* context, const char* name, WmModule** out);
-/* Takes back a module find gave, once the process's instances of it are freed. */
-typedef void (*DylinkRelease)(void* context, WmModule* module);
+typedef WmResult (*DylinkFind)(void* context, WmStore* store, const char* name, WmModule** out);
 
 typedef struct DylinkOptions
 {
@@ -46,25 +46,31 @@ typedef struct DylinkOptions
     /* The stack in linear memory, after every module's data; 0 for 64 KiB. */
     uint32_t stack_size;
     /*
-     * NULL, or the program's memory kept apart from an earlier process of
-     * the same program and libraries (back from swap): the program takes it
-     * and the libraries are bound to it, nothing written into it
-     * (wm_instantiate_with_memory); dylink_start is then not called. Only
-     * for a program that defines its memory.
+     * NULL, or the memory store kept from an earlier process of the same
+     * program and libraries (back from swap): the program and the libraries
+     * are bound to it, nothing written into it (wm_instance_new_with_memory),
+     * whether the program defines it or imports it; dylink_start is then not
+     * called.
      */
     WmMemory* memory;
-    /* NULL: the process frees the modules find gave (wm_module_free). */
-    DylinkRelease release;
+    /*
+     * Where the process is made (decision 3): instances, the memory and table
+     * when the program imports them, globals, and its own records, which
+     * dylink_free frees; the rest goes with the store (wm_store_free), or all
+     * but the memory (wm_store_release). NULL: a store of the process's own,
+     * which dylink_free frees.
+     */
+    WmStore* store;
 } DylinkOptions;
 
 /* Whether the module has a dylink.0 section. */
 int dylink_is(const WmModule* module);
 
 /*
- * The program and the libraries it needs, instantiated and linked, none of
- * their code run. The program stays the caller's; the libraries belong to
- * the process, which is kept on failure too, so that dylink_free releases
- * it. The options need not outlive the call.
+ * The program and the libraries it needs, instantiated and linked in the
+ * store, none of their code run. The modules stay the caller's and the
+ * finder's. The process is kept on failure too, so that dylink_free
+ * releases it. The options need not outlive the call.
  */
 WmResult dylink_build(Dylink** out, WmModule* program, const DylinkOptions* options);
 /* Start functions, data relocations and constructors, dependencies first; once. */

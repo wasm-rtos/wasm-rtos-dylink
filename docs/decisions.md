@@ -277,8 +277,8 @@ shares a program's.
 
 ## 3. A process is built in its task's store
 
-**Decided (2026-11-28), being built.** On
-wasm-rtos-vm decision 25 and wasm-rtos decision 18.
+**Decided and built (2026-11-28).** On wasm-rtos-vm decision 25 and
+wasm-rtos decision 18.
 
 ### Problem
 
@@ -299,16 +299,23 @@ them with a store.
   the task swaps out). `owns_memory`, `owns_table`, the list of globals
   and the order go. Without a store, `dylink_build` makes one of its own
   and `dylink_free` frees it: a host on `wm.h` alone is unchanged.
-- **Modules**: `find` gives a module of the engine that its owner keeps,
-  or one loaded in the store (`wm_module_load_in`), freed with it.
-  `dylink_free` never frees a module, so `DylinkOptions.release`
-  (decision 2) goes before it is released (this repository is not at 1.0
-  yet).
+- **Modules**: `find` is given the store, and gives a module of the
+  engine that its owner keeps, or one loaded in the store
+  (`wm_module_load_in`), freed with it. `dylink_free` never frees a module,
+  so `DylinkOptions.release` (decision 2) goes before it is released (this
+  repository is not at 1.0 yet).
+- **Back from swap** the program is built on the memory the store kept
+  whether it defines it or imports one this process made: a program
+  linked with `--import-memory` swaps out too.
 - **`os_dylink.c`**: a library by bytes and a file of the directory keep
   their module of the engine and are told when its last instance goes
   (`wm_module_on_unused`): the module is freed then, and a file's image
-  closed. `users`, `references` and the masks go. The same file under two
-  names in one process: the second module is loaded in the store.
+  closed. `users`, `references`, the masks and the loader's own process
+  record go: its process is the `Dylink`.
+- **The same module under two names** in one process (one file, two
+  needed names) is one library, linked once: one module cannot be two
+  objects of a process, and loading the same bytes twice would be the
+  copy decision 2 removed.
 
 ### Why
 
@@ -322,10 +329,26 @@ them with a store.
 
 ### Steps
 
-| # | What | Where |
-|---|---|---|
-| 1 | vm decision 25 and kernel decision 18 built | other repositories |
-| 2 | `DylinkOptions.store`; build in it; owns flags, globals list, `release` out | `dylink.c`, `dylink.h` |
-| 3 | Libraries and files on `wm_module_on_unused` | `os_dylink.c` |
-| 4 | Tests as decision 2's, and a swap of a program that imports its memory; each rule broken on purpose fails | `test/test.c` |
-| 5 | Boards: ESP32 with the card | board tests |
+| # | What | Where | Status |
+|---|---|---|---|
+| 1 | vm decision 25 and kernel decision 18 built | other repositories | done |
+| 2 | `DylinkOptions.store`; build in it; owns flags, globals list, `release` out | `dylink.c`, `dylink.h` | done |
+| 3 | Libraries and files on `wm_module_on_unused` | `os_dylink.c` | done |
+| 4 | Tests as decision 2's, and a swap of a program that imports its memory; each rule broken on purpose fails | `test/test.c` | done |
+| 5 | Boards: ESP32 with the card | board tests | |
+
+### Checks
+
+- `tools/check.sh`, 68 checks in each of its three builds, also with
+  `OS_HAS_MEMORY_ACCOUNTING=1` under AddressSanitizer (where decision 2's
+  hole was). New: a program linked with `--import-memory`
+  (`test/program_import.wasm`) swapped out in the library's work and
+  back, ending with the library's count; on the interpreter alone, a
+  process in a host's store released to its memory, built again on it;
+  the process's records charged to the store and freed with it.
+- Broken on purpose, one at a time (9): a library's or a file's module
+  never freed, a file never closed, a library not told of its last
+  instance, the loader building in a store of its own, records charged to
+  none, an imported table outside the store, a process's own store never
+  freed, a failed swap-in that frees the memory (kernel): each fails.
+- `dylink.c` and `os_dylink.c`: 109 lines in, 193 out.

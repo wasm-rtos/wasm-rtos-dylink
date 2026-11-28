@@ -57,9 +57,9 @@ functions (wasm-rtos-vm decision 23: `wm_module_imports`,
 ## On the interpreter alone
 
 ```c
-DylinkOptions options = {context, find_library, host_resolver, host_context, 0};
+DylinkOptions options = {context, find_library, host_resolver, host_context, 0, NULL, store};
 Dylink* process;
-WmResult r = dylink_build(&process, program, &options);   /* instantiated and linked, nothing run */
+WmResult r = dylink_build(&process, program, &options);   /* made in store and linked, nothing run */
 if (!r)
     r = dylink_start(process, runtime);                    /* start functions, relocations, constructors */
 WmInstance* app = dylink_instance(process);
@@ -67,9 +67,14 @@ WmInstance* app = dylink_instance(process);
 dylink_free(process);
 ```
 
-The process frees the modules `find_library` gave. A host that shares
-them sets `options.release`: `dylink_free` then gives each back to it,
-after its instances.
+Everything the process makes is in `store` (wasm-rtos-vm decision 25):
+`dylink_free` frees its own records, and the instances, memory, table and
+globals go with the store (`wm_store_free`), or all but the memory
+(`wm_store_release`). With no store given the process makes one of its
+own, which `dylink_free` frees. `find_library(context, store, name, &out)`
+gives a module it keeps (shared, told of its last instance:
+`wm_module_on_unused`) or one it loads in the store; the process never
+frees a module.
 
 ## Saving and swapping a linked program
 
@@ -80,11 +85,11 @@ back into a process built again from the same program and libraries:
 task as for any. A library that is not the one saved is refused.
 
 A linked task swaps out as any (`os_task_swap_out`): its frames go to the
-page store and the rest of the process is freed; back from swap the
-program is built on its memory kept apart and the libraries are bound to
-it, with nothing written into it and nothing started again. A program
-built with `clang -pie` defines its memory and swaps; one that imports a
-memory dylink makes answers `OS_STATUS_UNSUPPORTED`.
+page store and the rest of the process is freed, the memory staying in
+the task's store; back from swap the program is built on that memory and
+the libraries are bound to it, with nothing written into it and nothing
+started again. Whether the program defines its memory or imports one
+dylink made (`--import-memory`), it swaps.
 
 ## Building and checking
 

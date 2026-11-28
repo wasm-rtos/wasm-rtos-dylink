@@ -27,7 +27,8 @@ OsStatus os_dylink_add(void);
  * A shared library under the name programs list as needed. The name and the
  * bytes stay the caller's and must stay valid while programs use them; the
  * module of them is parsed once and shared by the processes linked with it
- * (decision 2), freed when the last of them is. A name given again is refused.
+ * (decisions 2, 3): the engine's, charged to no task, freed with its last
+ * instance. A name given again is refused.
  */
 OsStatus os_dylink_add_library(const char* name, const uint8_t* bytes, uint32_t size);
 
@@ -41,8 +42,8 @@ OsStatus os_dylink_add_library(const char* name, const uint8_t* bytes, uint32_t 
  * libui.so gets <path>/libui.so, unless a library was added by bytes under
  * that name. The file is opened when a program links it, mapped where the
  * file system can (run in place) and read into RAM otherwise; processes
- * linked with a file of the same contents share it, each holds it until its
- * process is freed (swapped out or ended). A needed name with '/' in it, "."
+ * linked with a file of the same contents share it and its module, closed
+ * with the module's last instance (every process swapped out or ended). A needed name with '/' in it, "."
  * or ".." is not opened. The path, absolute, stays the caller's; NULL forgets
  * it; a new one is for programs linked after.
  */

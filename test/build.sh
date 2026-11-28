@@ -15,4 +15,8 @@ if "$LD" --help 2>&1 | grep -- '--experimental-pic' >/dev/null; then pic+=(--exp
 "$LD" -m wasm32 ${pic[@]+"${pic[@]}"} --pie --no-entry --export=app_main --export=app_name_char \
     --export=app_struct --export=app_callback --export=app_counter --export=app_work_only --export=app_saved --export=_start \
     -o program.wasm program.o library.so
+# The same program importing its memory, which the loader then makes (swaps out too: decision 3).
+"$LD" -m wasm32 ${pic[@]+"${pic[@]}"} --pie --no-entry --import-memory --export=app_main --export=app_name_char \
+    --export=app_struct --export=app_callback --export=app_counter --export=app_work_only --export=app_saved --export=_start \
+    -o program_import.wasm program.o library.so
 rm -f library.o program.o

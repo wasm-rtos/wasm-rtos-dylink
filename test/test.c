@@ -21,6 +21,8 @@ typedef struct Binary
 
 static int g_failures;
 static Binary g_library;
+/* The program linked with --import-memory: the loader makes its memory. */
+static Binary g_import;
 
 static void check(int ok, const char* what)
 {
@@ -129,12 +131,13 @@ static OsStatus slot_read(void* context, uint32_t slot, void* frame)
     return OS_STATUS_OK;
 }
 
-static WmResult find(void* context, const char* name, WmModule** out)
+/* A finder that keeps nothing: each process's library is loaded in its store and goes with it. */
+static WmResult find(void* context, WmStore* store, const char* name, WmModule** out)
 {
     (void)context;
     if (strcmp(name, "library.so"))
         return "unlinkable: no such library";
-    return wm_module_load(out, g_library.bytes, g_library.size);
+    return wm_module_load_in(out, store, g_library.bytes, g_library.size);
 }
 
 static WmFunc* function(WmInstance* instance, const char* name)
@@ -188,22 +191,31 @@ static void alone(const Binary* app)
     check(call(runtime, instance, "app_counter", 0, &ok) == 2 && ok, "the library keeps its data between calls");
     dylink_free(process);
 
-    /* As the kernel swaps: stopped inside the library, its state kept, the memory kept apart, all else freed. */
+    /* As the kernel swaps: stopped inside the library, its state kept, the store released to its memory. */
     {
+        WmStore* store = wm_store_new(NULL);
         WmRuntime* again = wm_runtime_new(64u * 1024u, 1024u);
         WmMemory* kept;
         value = 0;
         g_state.length = g_state.at = 0;
         process = NULL;
+        options.store = store;
         check(dylink_build(&process, module, &options) == NULL && dylink_start(process, runtime) == NULL,
-              "a process built again, for a swap");
+              "a process built again in a store of the host's, for a swap");
         instance = dylink_instance(process);
         wm_set_fuel(runtime, 20000);
         result = wm_call(runtime, function(instance, "app_saved"), NULL, &value);
-        check(result == wm_fuel_exhausted && wm_snapshot_write_state(runtime, instance, state_put, NULL) == NULL &&
-                  (kept = wm_instance_detach_memory(instance)) != NULL,
-              "stopped in the library's work, its state written, the program's memory kept apart");
-        dylink_free(process);
+        check(result == wm_fuel_exhausted && wm_snapshot_write_state(runtime, instance, state_put, NULL) == NULL,
+              "stopped in the library's work, its state written");
+        {
+            size_t with_records = wm_store_bytes(store);
+            dylink_free(process);
+            check(wm_store_bytes(store) < with_records, "the process's records were the store's, and went with it");
+        }
+        wm_store_release(store);
+        kept = wm_store_memory(store, 0);
+        check(kept != NULL && wm_store_memory(store, 1) == NULL && wm_module_instance_count(module) == 0,
+              "the process freed, the store released: only the memory is left in it");
         wm_runtime_free(runtime);
         runtime = again;
         options.memory = kept;
@@ -212,10 +224,12 @@ static void alone(const Binary* app)
                   wm_snapshot_read(runtime, dylink_instance(process), state_get, NULL) == NULL,
               "built on the kept memory, nothing run, nothing written into it; the state read over it");
         options.memory = NULL;
+        options.store = NULL;
         wm_disable_fuel(runtime);
         check(wm_resume(runtime, &value) == NULL && value == 2,
               "it goes on and ends with the library's count it had: the library's data was not written again");
         dylink_free(process);
+        wm_store_free(store);
     }
     wm_module_free(module);
     wm_runtime_free(runtime);
@@ -653,6 +667,17 @@ static void kernel(const Binary* app)
         check(whole == 2U && result == 2U && !os_task_is_swapped(swapped) &&
                   os_task_get_run_count(swapped) == os_task_get_run_count(fresh),
               "back on its kept memory, it ends as a run that never left: the same count, the same slices");
+        {
+            /* Decision 3: the memory is the task's store's, whichever made it. */
+            OsTaskHandle imported = task_of(&g_import, "app_saved", "imported");
+            check(imported && os_schedule() == OS_STATUS_OK && os_task_get_state(imported) == OS_TASK_READY &&
+                      os_task_swap_out(imported) == OS_STATUS_OK && os_task_is_swapped(imported),
+                  "a program importing its memory, which the loader made, swapped out in the library's work");
+            check(imported && run_to_end(imported) == 2U && !os_task_is_swapped(imported),
+                  "back on the memory its store kept, it ends with the library's count it had (2)");
+            if (imported)
+                os_task_delete(imported);
+        }
 
         /* Swapped out, then the whole system saved for a deep sleep and restored. */
         {
@@ -688,7 +713,8 @@ int main(void)
 {
     Binary app;
     wm_set_allocator(counted);
-    if (!load("test/program.wasm", &app) || !load("test/library.so", &g_library))
+    if (!load("test/program.wasm", &app) || !load("test/library.so", &g_library) ||
+        !load("test/program_import.wasm", &g_import))
     {
         printf("FAIL the test's program and library (test/build.sh)\n");
         return 1;
@@ -701,6 +727,7 @@ int main(void)
           "a second task costs the same with its library by bytes or from a file: neither parses it again");
     free(app.bytes);
     free(g_library.bytes);
+    free(g_import.bytes);
     printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures != 0;
 }

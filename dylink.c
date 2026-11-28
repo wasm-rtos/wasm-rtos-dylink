@@ -95,9 +95,9 @@ typedef struct Got
 struct Dylink
 {
     const DylinkOptions* options;
-    /* Kept from the options, for the modules find gave. */
-    void* context;
-    DylinkRelease release;
+    /* Where everything is made (wasm-rtos-dylink decision 3): the options', or one of its own. */
+    WmStore* store;
+    uint8_t owns_store;
     Object* objects;
     uint32_t count;
     uint32_t capacity;
@@ -105,13 +105,7 @@ struct Dylink
     uint32_t* order;
     uint32_t order_count;
     WmMemory* memory;
-    uint8_t owns_memory;
     WmTable* table;
-    uint8_t owns_table;
-    /* Every global made here, freed with the process. */
-    WmGlobal** globals;
-    uint32_t global_count;
-    uint32_t global_capacity;
     Got* got;
     uint32_t got_count;
     uint32_t got_capacity;
@@ -131,15 +125,22 @@ struct Dylink
 
 typedef Dylink State;
 
+/* The store the process being built makes its records in: they are freed by dylink_free, before the store. */
+static WmStore* g_records;
+
+/* As wm_allocate, a new record charged to that store. */
+static void* grow(void* p, size_t size) { return wm_store_allocate(g_records, p, size); }
+
 static void* allocate(size_t size)
 {
-    void* p = wm_allocate(NULL, size ? size : 1u);
+    void* p = grow(NULL, size ? size : 1u);
     if (p)
         memset(p, 0, size);
     return p;
 }
 
 static void release(void* p) { wm_allocate(p, 0); }
+
 
 static int is(const char* name, uint32_t length, const char* text)
 {
@@ -350,22 +351,10 @@ static WmResult find_symbol(State* s, uint8_t kind, const char* name, uint32_t l
     return NULL;
 }
 
+/* A global of the convention's, in the store: it goes with it. */
 static WmGlobal* new_global(State* s, uint8_t type, uint8_t mutable_, uint64_t value)
 {
-    WmGlobal* g;
-    if (s->global_count == s->global_capacity)
-    {
-        uint32_t capacity = s->global_capacity ? s->global_capacity * 2u : 16u;
-        WmGlobal** globals = (WmGlobal**)wm_allocate(s->globals, capacity * sizeof(WmGlobal*));
-        if (!globals)
-            return NULL;
-        s->globals = globals;
-        s->global_capacity = capacity;
-    }
-    g = wm_global_new(type, mutable_, value);
-    if (g)
-        s->globals[s->global_count++] = g;
-    return g;
+    return wm_global_new_in(s->store, type, mutable_, value);
 }
 
 /* The import of this kind and names, of the module being instantiated. */
@@ -434,7 +423,7 @@ static WmResult global_import(State* s, const WmExternType* t, WmGlobal** out)
         if (s->got_count == s->got_capacity)
         {
             uint32_t capacity = s->got_capacity ? s->got_capacity * 2u : 16u;
-            Got* entries = (Got*)wm_allocate(s->got, capacity * sizeof(Got));
+            Got* entries = (Got*)grow(s->got, capacity * sizeof(Got));
             if (!entries)
                 return E_MEMORY;
             s->got = entries;
@@ -538,7 +527,7 @@ static WmResult add_object(State* s, const char* name, WmModule* module, int is_
     if (s->count == s->capacity)
     {
         uint32_t capacity = s->capacity ? s->capacity * 2u : 4u;
-        Object* objects = (Object*)wm_allocate(s->objects, capacity * sizeof(Object));
+        Object* objects = (Object*)grow(s->objects, capacity * sizeof(Object));
         if (!objects)
             return E_MEMORY;
         s->objects = objects;
@@ -558,15 +547,6 @@ static WmResult add_object(State* s, const char* name, WmModule* module, int is_
     return parse_section(&o->meta, &section);
 }
 
-/* A module find gave: to the embedder's release, or freed. */
-static void give_back(State* s, WmModule* module)
-{
-    if (s->release)
-        s->release(s->context, module);
-    else
-        wm_module_free(module);
-}
-
 /* Every library the program needs, through the embedder's finder. A cycle is fine: symbols come later. */
 static WmResult collect(State* s, uint32_t index)
 {
@@ -584,17 +564,19 @@ static WmResult collect(State* s, uint32_t index)
             WmModule* module = NULL;
             if (!s->options || !s->options->find)
                 return E_MISSING;
-            if ((result = s->options->find(s->options->context, needed, &module)))
+            /* A module of the finder's, or one it loaded in the store: never freed here. */
+            if ((result = s->options->find(s->options->context, s->store, needed, &module)))
                 return result;
             if (!module)
                 return E_MISSING;
-            if ((result = add_object(s, needed, module, 0, &dependency)))
-            {
-                /* Not the process's yet unless it was added. */
-                if (s->count == 0 || s->objects[s->count - 1u].module != module)
-                    give_back(s, module);
+            /* The same module under another name (one file, two names): the library already in. */
+            for (uint32_t k = 0; k < s->count && found < 0; ++k)
+                if (s->objects[k].module == module)
+                    found = (int)k;
+            if (found >= 0)
+                dependency = (uint32_t)found;
+            else if ((result = add_object(s, needed, module, 0, &dependency)))
                 return result;
-            }
         }
         else
             dependency = (uint32_t)found;
@@ -901,25 +883,26 @@ static WmResult build(State* s, WmModule* program)
     /* The program first: its memory and table, grown to fit everything, are the libraries'. */
     program_has_memory = wm_module_memories(program, 0, &program_memory) != 0;
     program_has_table = wm_module_tables(program, 0, &program_table) != 0;
-    /* Back from swap: the memory kept apart is the program's own, with its bytes. */
-    if (kept && (!program_has_memory || program_memory.module))
+    /*
+     * Back from swap: the memory the store kept, with its bytes, whichever made it (the program, or
+     * this process for a program that imports it); everything else is made in the store too.
+     */
+    if (kept && !program_has_memory)
         return E_UNSUPPORTED;
-    if (program_has_memory && program_memory.module)
+    if (program_has_memory && program_memory.module && !kept)
     {
-        if (!(s->memory = wm_memory_new_paged(pages, max_pages, (uint8_t)page_log2)))
+        if (!(s->memory = wm_memory_new_in(s->store, pages, max_pages, (uint8_t)page_log2)))
             return E_MEMORY;
-        s->owns_memory = 1;
     }
     if (program_has_table && program_table.module)
     {
-        if (!(s->table = wm_table_new(WM_FUNCREF, table_size, max_table)))
+        if (!(s->table = wm_table_new_in(s->store, WM_FUNCREF, table_size, max_table)))
             return E_MEMORY;
-        s->owns_table = 1;
     }
     main = &s->objects[main_index];
     s->current = main;
-    if ((result = kept ? wm_instantiate_with_memory(&main->instance, program, kept, resolve, s)
-                       : wm_instantiate(&main->instance, program, NULL, resolve, s)))
+    if ((result = kept ? wm_instance_new_with_memory(&main->instance, s->store, program, kept, resolve, s)
+                       : wm_instance_new(&main->instance, s->store, program, NULL, resolve, s)))
         return result;
     if (kept)
     {
@@ -944,9 +927,8 @@ static WmResult build(State* s, WmModule* program)
     }
     if (!s->table)
     {
-        if (!(s->table = wm_table_new(WM_FUNCREF, table_size, max_table)))
+        if (!(s->table = wm_table_new_in(s->store, WM_FUNCREF, table_size, max_table)))
             return E_MEMORY;
-        s->owns_table = 1;
     }
     for (uint32_t i = 0; i < s->order_count; ++i)
     {
@@ -955,8 +937,9 @@ static WmResult build(State* s, WmModule* program)
             continue;
         s->current = o;
         /* On a kept memory a library that imports it is bound to it, its data not written again. */
-        if ((result = kept && imports_memory(o->module) ? wm_instantiate_with_memory(&o->instance, o->module, kept, resolve, s)
-                                                       : wm_instantiate(&o->instance, o->module, NULL, resolve, s)))
+        if ((result = kept && imports_memory(o->module)
+                          ? wm_instance_new_with_memory(&o->instance, s->store, o->module, kept, resolve, s)
+                          : wm_instance_new(&o->instance, s->store, o->module, NULL, resolve, s)))
             return result;
     }
 
@@ -971,18 +954,31 @@ WmResult dylink_build(Dylink** out, WmModule* program, const DylinkOptions* opti
     State* s;
     WmResult result;
     *out = NULL;
+    WmStore* store = options ? options->store : NULL;
+    uint8_t owns_store = 0;
     if (!program)
         return E_MISSING;
-    if (!(s = (State*)allocate(sizeof(State))))
-        return E_MEMORY;
-    s->options = options;
-    if (options)
+    /* Without one given, a store of the process's own, freed with it. */
+    if (!store)
     {
-        s->context = options->context;
-        s->release = options->release;
+        if (!(store = wm_store_new(NULL)))
+            return E_MEMORY;
+        owns_store = 1;
     }
+    g_records = store;
+    if (!(s = (State*)allocate(sizeof(State))))
+    {
+        g_records = NULL;
+        if (owns_store)
+            wm_store_free(store);
+        return E_MEMORY;
+    }
+    s->options = options;
+    s->store = store;
+    s->owns_store = owns_store;
     *out = s;
     result = build(s, program);
+    g_records = NULL;
     /* The options need not outlive the call. */
     s->options = NULL;
     return result;
@@ -998,29 +994,21 @@ WmInstance* dylink_instance(const Dylink* s)
 
 void dylink_free(Dylink* s)
 {
+    WmStore* own;
     if (!s)
         return;
-    /* Instances first: they may hold the shared memory and table. */
-    for (uint32_t i = 0; i < s->count; ++i)
-        wm_instance_free(s->objects[i].instance);
-    for (uint32_t i = 0; i < s->global_count; ++i)
-        wm_global_free(s->globals[i]);
-    if (s->owns_memory)
-        wm_memory_free(s->memory);
-    if (s->owns_table)
-        wm_table_free(s->table);
+    /* Its records; what it made in the store goes with the store (or with its own, here). */
     for (uint32_t i = 0; i < s->count; ++i)
     {
         Object* o = &s->objects[i];
         free_metadata(&o->meta);
         release(o->name);
         release(o->bound);
-        if (!o->is_main)
-            give_back(s, o->module);
     }
+    own = s->owns_store ? s->store : NULL;
     release(s->objects);
     release(s->order);
-    release(s->globals);
     release(s->got);
     release(s);
+    wm_store_free(own);
 }

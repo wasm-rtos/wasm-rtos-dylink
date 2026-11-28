@@ -26,6 +26,14 @@
 - **A library is parsed once, for every process linked with it**
   (decision 2): a library added by bytes or a file of the directory keeps
   one module while processes use it, freed with the last; a swapped-out
-  task holds none. On the interpreter alone, `DylinkOptions.release`
-  (the last field) takes back the modules `find` lent; without it the
-  process frees them, as before.
+  task holds none.
+- **A process is built in its task's store** (decision 3, on
+  wasm-rtos-vm decision 25 and wasm-rtos decision 18):
+  `DylinkOptions.store` (the last field); everything `dylink_build` makes
+  goes in it, its records too, and goes with it, the memory staying when
+  the task swaps out. A program that imports its memory now swaps out too.
+  `find` gains the store: it gives a module it keeps, or one loaded in the
+  store; the process never frees a module. The same library under two
+  names in one process is one library. The loader's libraries and files
+  keep a module of the engine and are told of its last instance
+  (`wm_module_on_unused`): the counts of decision 2 go.
