@@ -335,7 +335,7 @@ them with a store.
 | 2 | `DylinkOptions.store`; build in it; owns flags, globals list, `release` out | `dylink.c`, `dylink.h` | done |
 | 3 | Libraries and files on `wm_module_on_unused` | `os_dylink.c` | done |
 | 4 | Tests as decision 2's, and a swap of a program that imports its memory; each rule broken on purpose fails | `test/test.c` | done |
-| 5 | Boards: ESP32 with the card | board tests | |
+| 5 | Boards: ESP32 with the card | board tests | done |
 
 ### Checks
 
@@ -352,3 +352,8 @@ them with a store.
   none, an imported table outside the store, a process's own store never
   freed, a failed swap-in that frees the memory (kernel): each fails.
 - `dylink.c` and `os_dylink.c`: 109 lines in, 193 out.
+- ESP32 with the card, two runs in a row: every check passes (16); the
+  first linked task 30236 bytes of heap, the second 27104 (29740 and
+  26676 before: the store and the header before each allocation); linked
+  from the card in 66 ms, back from swap in 56 ms; the free heap after
+  shutdown the same after each run (250220).
