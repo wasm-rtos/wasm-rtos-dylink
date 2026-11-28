@@ -2,7 +2,8 @@
 # Builds and runs the test on the kernel and the interpreter next to this
 # repository: KERNEL (default ../wasm-rtos) and VM (default its vm/), under
 # AddressSanitizer and UndefinedBehaviorSanitizer, then ASan alone (the
-# predecoded loop) and with every memory paged.
+# predecoded loop), with every memory paged, and with every byte of a
+# task's store counted (the kernel's memory accounting).
 set -uo pipefail
 cd "$(dirname "$0")/.."
 KERNEL="$(cd "${KERNEL:-../wasm-rtos}" && pwd)"
@@ -15,7 +16,8 @@ ln -s "$KERNEL/include" "$out/include"
 ln -s "$KERNEL/hw" "$out/hw"
 ln -s "$VM/source" "$out/vm/source"
 fail=0
-for mode in "-fsanitize=address,undefined" "-fsanitize=address" "-fsanitize=address -DWM_MEMORY_ALWAYS_PAGED=1"; do
+for mode in "-fsanitize=address,undefined" "-fsanitize=address" "-fsanitize=address -DWM_MEMORY_ALWAYS_PAGED=1" \
+    "-fsanitize=address -DOS_HAS_MEMORY_ACCOUNTING=1 -DWM_STORE_BYTES=1"; do
     # shellcheck disable=SC2086
     if ! cc -std=c11 -O1 -g $mode -w -D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L -I. -I"$out" -I"$VM/source" \
             test/test.c dylink.c os_dylink.c "$out"/*.c "$out"/hw/*.c "$VM"/source/wm_*.c -lm -o build/test 2>build/cc.txt; then

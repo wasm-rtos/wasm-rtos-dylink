@@ -210,7 +210,9 @@ static void alone(const Binary* app)
         {
             size_t with_records = wm_store_bytes(store);
             dylink_free(process);
-            check(wm_store_bytes(store) < with_records, "the process's records were the store's, and went with it");
+            /* Counted only where the interpreter counts a store's bytes. */
+            check(!WM_STORE_BYTES || wm_store_bytes(store) < with_records,
+                  "the process's records were the store's, and went with it");
         }
         wm_store_release(store);
         kept = wm_store_memory(store, 0);
