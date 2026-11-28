@@ -100,7 +100,7 @@ static WmResult find_file(WmStore* store, const char* name, WmModule** out)
         if (os_fs_image_open(path, &free_file->image) != OS_STATUS_OK)
             return missing;
         /* The engine's, shared by the processes linked with it; it goes with the last of their instances. */
-        if ((result = wm_module_load(&free_file->module, free_file->image.bytes, free_file->image.size)) != NULL)
+        if ((result = wm_module_load(&free_file->module, NULL, free_file->image.bytes, free_file->image.size)) != NULL)
         {
             free_file->module = NULL;
             os_fs_image_close(&free_file->image);
@@ -126,7 +126,7 @@ static WmResult find(void* context, WmStore* store, const char* name, WmModule**
             continue;
         if (library->module == NULL)
         {
-            WmResult result = wm_module_load(&library->module, library->bytes, library->size);
+            WmResult result = wm_module_load(&library->module, NULL, library->bytes, library->size);
             if (result != NULL)
             {
                 library->module = NULL;

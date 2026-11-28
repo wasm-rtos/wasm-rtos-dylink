@@ -354,7 +354,7 @@ static WmResult find_symbol(State* s, uint8_t kind, const char* name, uint32_t l
 /* A global of the convention's, in the store: it goes with it. */
 static WmGlobal* new_global(State* s, uint8_t type, uint8_t mutable_, uint64_t value)
 {
-    return wm_global_new_in(s->store, type, mutable_, value);
+    return wm_global_new(s->store, type, mutable_, value);
 }
 
 /* The import of this kind and names, of the module being instantiated. */
@@ -891,12 +891,12 @@ static WmResult build(State* s, WmModule* program)
         return E_UNSUPPORTED;
     if (program_has_memory && program_memory.module && !kept)
     {
-        if (!(s->memory = wm_memory_new_in(s->store, pages, max_pages, (uint8_t)page_log2)))
+        if (!(s->memory = wm_memory_new(s->store, pages, max_pages, (uint8_t)page_log2)))
             return E_MEMORY;
     }
     if (program_has_table && program_table.module)
     {
-        if (!(s->table = wm_table_new_in(s->store, WM_FUNCREF, table_size, max_table)))
+        if (!(s->table = wm_table_new(s->store, WM_FUNCREF, table_size, max_table)))
             return E_MEMORY;
     }
     main = &s->objects[main_index];
@@ -927,7 +927,7 @@ static WmResult build(State* s, WmModule* program)
     }
     if (!s->table)
     {
-        if (!(s->table = wm_table_new_in(s->store, WM_FUNCREF, table_size, max_table)))
+        if (!(s->table = wm_table_new(s->store, WM_FUNCREF, table_size, max_table)))
             return E_MEMORY;
     }
     for (uint32_t i = 0; i < s->order_count; ++i)

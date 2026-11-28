@@ -60,7 +60,7 @@ static size_t module_bytes(void)
 {
     size_t before = g_live, size;
     WmModule* module = NULL;
-    if (wm_module_load(&module, g_library.bytes, g_library.size))
+    if (wm_module_load(&module, NULL, g_library.bytes, g_library.size))
         return 0;
     size = g_live - before;
     wm_module_free(module);
@@ -137,7 +137,7 @@ static WmResult find(void* context, WmStore* store, const char* name, WmModule**
     (void)context;
     if (strcmp(name, "library.so"))
         return "unlinkable: no such library";
-    return wm_module_load_in(out, store, g_library.bytes, g_library.size);
+    return wm_module_load(out, store, g_library.bytes, g_library.size);
 }
 
 static WmFunc* function(WmInstance* instance, const char* name)
@@ -157,7 +157,9 @@ static uint32_t call(WmRuntime* runtime, WmInstance* instance, const char* name,
 /* dylink.c alone, on the interpreter. */
 static void alone(const Binary* app)
 {
-    WmRuntime* runtime = wm_runtime_new(64u * 1024u, 1024u);
+    /* The host's own store, for its runtimes; the process makes one of its own until it is given this. */
+    WmStore* runtimes = wm_store_new(NULL);
+    WmRuntime* runtime = wm_runtime_new(runtimes, 64u * 1024u, 1024u);
     WmModule* module = NULL;
     Dylink* process = NULL;
     WmInstance* instance;
@@ -166,7 +168,7 @@ static void alone(const Binary* app)
     WmResult result;
     int ok;
 
-    check(!wm_module_load(&module, app->bytes, app->size) && dylink_is(module), "the program has dylink.0");
+    check(!wm_module_load(&module, NULL, app->bytes, app->size) && dylink_is(module), "the program has dylink.0");
     check(dylink_build(&process, module, &options) == NULL && (instance = dylink_instance(process)) != NULL,
           "built with its library, none of their code run");
     if (!process || !dylink_instance(process))
@@ -194,7 +196,7 @@ static void alone(const Binary* app)
     /* As the kernel swaps: stopped inside the library, its state kept, the store released to its memory. */
     {
         WmStore* store = wm_store_new(NULL);
-        WmRuntime* again = wm_runtime_new(64u * 1024u, 1024u);
+        WmRuntime* again = wm_runtime_new(runtimes, 64u * 1024u, 1024u);
         WmMemory* kept;
         value = 0;
         g_state.length = g_state.at = 0;
@@ -235,6 +237,7 @@ static void alone(const Binary* app)
     }
     wm_module_free(module);
     wm_runtime_free(runtime);
+    wm_store_free(runtimes);
 }
 
 /* A stream in RAM, for the whole system. */
