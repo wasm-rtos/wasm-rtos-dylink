@@ -274,3 +274,58 @@ shares a program's.
   written into freed memory (AddressSanitizer). The kernel's own shared
   programs (kernel decision 9) do the same: two tasks spawned of one
   program, the first deleted, then the second. A kernel matter, open.
+
+## 3. A process is built in its task's store
+
+**Decided (2026-11-28), being built.** On
+wasm-rtos-vm decision 25 and wasm-rtos decision 18.
+
+### Problem
+
+`dylink.c` owns what it builds by rules of its own: `owns_memory`,
+`owns_table`, a list of the globals it made, instances freed before the
+memory and table they share, and the modules `find` gave, freed or given
+back (`release`, decision 2). `os_dylink.c` counts the processes of each
+library and file (`users`, `references`, a mask of each per process).
+Those are the engine's questions, and decision 25 of the engine answers
+them with a store.
+
+### Decision
+
+- **`DylinkOptions.store`** (the last field): `dylink_build` makes
+  everything in it: instances, the memory and table when the program
+  imports them, globals, and its own records. `dylink_free` frees its
+  records; the rest goes with the store (or with `wm_store_release` when
+  the task swaps out). `owns_memory`, `owns_table`, the list of globals
+  and the order go. Without a store, `dylink_build` makes one of its own
+  and `dylink_free` frees it: a host on `wm.h` alone is unchanged.
+- **Modules**: `find` gives a module of the engine that its owner keeps,
+  or one loaded in the store (`wm_module_load_in`), freed with it.
+  `dylink_free` never frees a module, so `DylinkOptions.release`
+  (decision 2) goes before it is released (this repository is not at 1.0
+  yet).
+- **`os_dylink.c`**: a library by bytes and a file of the directory keep
+  their module of the engine and are told when its last instance goes
+  (`wm_module_on_unused`): the module is freed then, and a file's image
+  closed. `users`, `references` and the masks go. The same file under two
+  names in one process: the second module is loaded in the store.
+
+### Why
+
+- dylink keeps only what is dylink.0's: the convention, the GOT, the
+  order of start functions. Who owns an object is the engine's.
+
+### Instead
+
+- **Keep decision 2's counts beside the store**: two counts of the same
+  thing.
+
+### Steps
+
+| # | What | Where |
+|---|---|---|
+| 1 | vm decision 25 and kernel decision 18 built | other repositories |
+| 2 | `DylinkOptions.store`; build in it; owns flags, globals list, `release` out | `dylink.c`, `dylink.h` |
+| 3 | Libraries and files on `wm_module_on_unused` | `os_dylink.c` |
+| 4 | Tests as decision 2's, and a swap of a program that imports its memory; each rule broken on purpose fails | `test/test.c` |
+| 5 | Boards: ESP32 with the card | board tests |
