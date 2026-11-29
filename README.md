@@ -77,6 +77,7 @@ typedef struct DylinkOptions
     WmStore* store;         /* where the process is made; NULL: one of its own */
 } DylinkOptions;
 
+int         dylink_is(const WmModule* module);   /* whether the module has a dylink.0 section */
 WmResult    dylink_build(Dylink** out, WmModule* program, const DylinkOptions* options);   /* made and linked */
 WmResult    dylink_start(Dylink* process, WmRuntime* runtime);   /* start functions, relocations, constructors */
 WmInstance* dylink_instance(const Dylink* process);              /* the program's, to call its exports */
