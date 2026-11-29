@@ -9,17 +9,14 @@
 #include "fs.h"
 #endif
 
-/* A library added by bytes, and its module while processes are linked with it (decision 2). */
+/* A library added by bytes, and its module while processes are linked with it (decisions 2, 3). */
 typedef struct Library
 {
     const char* name;
     const uint8_t* bytes;
     uint32_t size;
     WmModule* module;
-    uint32_t users;
 } Library;
-
-typedef char libraries_fit_a_mask[OS_DYLINK_MAX_LIBRARIES <= 32U ? 1 : -1];
 
 static Library g_libraries[OS_DYLINK_MAX_LIBRARIES];
 static uint32_t g_library_count;
@@ -27,42 +24,35 @@ static uint32_t g_library_count;
 static const char missing[] = "unlinkable: dylink.0 dependency is missing";
 
 #if OS_HAS_FS
-/* A library file open while processes are linked with it (decision 1), shared by its contents, with its module (decision 2). */
+/* A library file open while processes are linked with it (decision 1), shared by its contents, with its module. */
 typedef struct File
 {
     OsFsImage image;
     WmModule* module;
-    uint32_t references;
 } File;
-
-typedef char files_fit_a_mask[OS_DYLINK_MAX_FILES <= 32U ? 1 : -1];
 
 static File g_files[OS_DYLINK_MAX_FILES];
 static const char* g_directory;
 #endif
 
-typedef struct Process Process;
 /* Set by os_dylink_set_directory: a build that never calls it carries none of the files' code (kernel decision 3). */
-static WmResult (*g_find_file)(Process* process, const char* name, WmModule** out);
-static void (*g_release_files)(Process* process);
+static WmResult (*g_find_file)(WmStore* store, const char* name, WmModule** out);
 
-/* The loader's process: the linked instances, and the libraries and files whose modules they share. */
-struct Process
+/* The last instance of a library's module went (every process linked with it freed): the module goes. */
+static void library_unused(void* context, WmModule* module)
 {
-    Dylink* dylink;
-    uint32_t libraries;
-    uint32_t files;
-};
+    ((Library*)context)->module = NULL;
+    wm_module_free(module);
+}
 
 #if OS_HAS_FS
-static void file_release(uint32_t index)
+/* ... and a file's, which is closed with it. */
+static void file_unused(void* context, WmModule* module)
 {
-    if (g_files[index].references > 0U && --g_files[index].references == 0U)
-    {
-        wm_module_free(g_files[index].module);
-        g_files[index].module = NULL;
-        os_fs_image_close(&g_files[index].image);
-    }
+    File* file = (File*)context;
+    file->module = NULL;
+    wm_module_free(module);
+    os_fs_image_close(&file->image);
 }
 
 /* Not "", ".", ".." nor a path: a name stays inside the directory. */
@@ -72,15 +62,17 @@ static int is_file_name(const char* name)
 }
 
 /* The directory's file of that name: an open one of the same contents, or opened now; its module lent. */
-static WmResult find_file(Process* process, const char* name, WmModule** out)
+static WmResult find_file(WmStore* store, const char* name, WmModule** out)
 {
     char path[OS_FS_PATH_MAX];
     size_t directory = strlen(g_directory), length = strlen(name);
     int slash = directory == 0U || g_directory[directory - 1U] != '/';
     OsFsStat stat;
-    uint32_t index = OS_DYLINK_MAX_FILES, free_index = OS_DYLINK_MAX_FILES;
-    File* file;
+    File* file = NULL;
+    File* free_file = NULL;
+    WmResult result;
 
+    (void)store;
     if (!is_file_name(name) || directory + (size_t)slash + length >= sizeof(path))
         return missing;
     memcpy(path, g_directory, directory);
@@ -90,57 +82,42 @@ static WmResult find_file(Process* process, const char* name, WmModule** out)
     if (os_fs_stat(path, &stat) != OS_STATUS_OK || stat.type != OS_FS_TYPE_FILE)
         return missing;
 
-    for (uint32_t i = 0; i < OS_DYLINK_MAX_FILES && index == OS_DYLINK_MAX_FILES; ++i)
+    for (uint32_t i = 0; i < OS_DYLINK_MAX_FILES && file == NULL; ++i)
     {
-        if (g_files[i].references == 0U)
+        if (g_files[i].module == NULL)
         {
-            if (free_index == OS_DYLINK_MAX_FILES)
-                free_index = i;
+            if (free_file == NULL)
+                free_file = &g_files[i];
         }
         else if (g_files[i].image.size == stat.size &&
                  os_fs_file_matches(path, g_files[i].image.bytes, g_files[i].image.size))
-            index = i;
+            file = &g_files[i];
     }
-    if (index == OS_DYLINK_MAX_FILES)
+    if (file == NULL)
     {
-        if (free_index == OS_DYLINK_MAX_FILES)
+        if (free_file == NULL)
             return "unlinkable: too many dylink.0 library files open";
-        file = &g_files[free_index];
-        if (os_fs_image_open(path, &file->image) != OS_STATUS_OK)
+        if (os_fs_image_open(path, &free_file->image) != OS_STATUS_OK)
             return missing;
+        /* The engine's, shared by the processes linked with it; it goes with the last of their instances. */
+        if ((result = wm_module_load(&free_file->module, NULL, free_file->image.bytes, free_file->image.size)) != NULL)
         {
-            WmResult result = wm_module_load(&file->module, file->image.bytes, file->image.size);
-            if (result != NULL)
-            {
-                file->module = NULL;
-                os_fs_image_close(&file->image);
-                return result;
-            }
+            free_file->module = NULL;
+            os_fs_image_close(&free_file->image);
+            return result;
         }
-        index = free_index;
+        wm_module_on_unused(free_file->module, file_unused, free_file);
+        file = free_file;
     }
-    file = &g_files[index];
-    /* The same contents under another name in this process: a module of its own, as two libraries. */
-    if ((process->files & (1UL << index)) != 0U)
-        return wm_module_load(out, file->image.bytes, file->image.size);
-    ++file->references;
-    process->files |= 1UL << index;
     *out = file->module;
     return NULL;
-}
-
-static void release_files(Process* process)
-{
-    for (uint32_t i = 0; i < OS_DYLINK_MAX_FILES; ++i)
-        if ((process->files & (1UL << i)) != 0U)
-            file_release(i);
 }
 #endif
 
 /* A library added by bytes, its module loaded by the first process and lent to the rest; or the directory's file. */
-static WmResult find(void* context, const char* name, WmModule** out)
+static WmResult find(void* context, WmStore* store, const char* name, WmModule** out)
 {
-    Process* process = (Process*)context;
+    (void)context;
     *out = NULL;
     for (uint32_t i = 0; i < g_library_count; ++i)
     {
@@ -149,99 +126,51 @@ static WmResult find(void* context, const char* name, WmModule** out)
             continue;
         if (library->module == NULL)
         {
-            WmResult result = wm_module_load(&library->module, library->bytes, library->size);
+            WmResult result = wm_module_load(&library->module, NULL, library->bytes, library->size);
             if (result != NULL)
             {
                 library->module = NULL;
                 return result;
             }
-        }
-        if ((process->libraries & (1UL << i)) == 0U)
-        {
-            ++library->users;
-            process->libraries |= 1UL << i;
+            wm_module_on_unused(library->module, library_unused, library);
         }
         *out = library->module;
         return NULL;
     }
     if (g_find_file != NULL)
-        return g_find_file(process, name, out);
+        return g_find_file(store, name, out);
     return missing;
 }
 
-/* dylink gives a module back: one lent stays with its library or file until release; one of its own is freed. */
-static void give_back(void* context, WmModule* module)
-{
-    (void)context;
-    for (uint32_t i = 0; i < g_library_count; ++i)
-        if (g_libraries[i].module == module)
-            return;
-#if OS_HAS_FS
-    for (uint32_t i = 0; i < OS_DYLINK_MAX_FILES; ++i)
-        if (g_files[i].references > 0U && g_files[i].module == module)
-            return;
-#endif
-    wm_module_free(module);
-}
-
-static void library_release(uint32_t index)
-{
-    Library* library = &g_libraries[index];
-    if (library->users > 0U && --library->users == 0U)
-    {
-        wm_module_free(library->module);
-        library->module = NULL;
-    }
-}
-
-static WmResult build(void* context, WmModule* program, WmMemory* memory, WmResolver host, void* host_context,
-                      void** out_process, WmInstance** out_instance)
+static WmResult build(void* context, WmStore* store, WmModule* program, WmMemory* memory, WmResolver host,
+                      void* host_context, void** out_process, WmInstance** out_instance)
 {
     DylinkOptions options;
-    Process* process;
+    Dylink* process = NULL;
     WmResult result;
     (void)context;
     *out_process = NULL;
     *out_instance = NULL;
     if (!dylink_is(program))
         return os_not_mine;
-    process = (Process*)calloc(1U, sizeof(*process));
-    if (process == NULL)
-        return "exhaustion: out of memory";
     memset(&options, 0, sizeof(options));
-    /* Back from swap: built on the program's memory kept apart (kernel decision 17). */
+    /* Back from swap: built on the memory the task's store kept (kernel decisions 17, 18). */
     options.memory = memory;
-    options.context = process;
+    options.store = store;
     options.find = find;
-    options.release = give_back;
     options.host = host;
     options.host_context = host_context;
     options.stack_size = OS_DYLINK_STACK_SIZE;
-    result = dylink_build(&process->dylink, program, &options);
+    result = dylink_build(&process, program, &options);
     *out_process = process;
-    *out_instance = process->dylink != NULL ? dylink_instance(process->dylink) : NULL;
+    *out_instance = process != NULL ? dylink_instance(process) : NULL;
     return result;
 }
 
-static WmResult start(void* process, WmRuntime* runtime)
-{
-    return dylink_start(((Process*)process)->dylink, runtime);
-}
+static WmResult start(void* process, WmRuntime* runtime) { return dylink_start((Dylink*)process, runtime); }
 
-/* The instances first, then the modules they shared and the files those were read from. */
-static void release(void* opaque)
-{
-    Process* process = (Process*)opaque;
-    if (process == NULL)
-        return;
-    dylink_free(process->dylink);
-    for (uint32_t i = 0; i < g_library_count; ++i)
-        if ((process->libraries & (1UL << i)) != 0U)
-            library_release(i);
-    if (g_release_files != NULL)
-        g_release_files(process);
-    free(process);
-}
+/* Its records; the instances, memory and table go with the task's store, the modules with their last instance. */
+static void release(void* process) { dylink_free((Dylink*)process); }
 
 static const OsLoader g_loader = {build, start, release, NULL};
 
@@ -269,9 +198,8 @@ OsStatus os_dylink_set_directory(const char* path)
     if (path != NULL && (path[0] != '/' || strlen(path) >= OS_FS_PATH_MAX))
         return OS_STATUS_INVALID_ARGUMENT;
     g_directory = path;
-    /* Files stay held by the processes linked before; they are released as those are freed. */
+    /* Files stay open while processes linked before use them; each closes with its last instance. */
     g_find_file = path != NULL ? find_file : NULL;
-    g_release_files = release_files;
     return OS_STATUS_OK;
 }
 #endif
