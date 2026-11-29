@@ -9,13 +9,6 @@ shared objects. The format is the tools' convention,
 [DynamicLinking.md](https://github.com/WebAssembly/tool-conventions/blob/main/DynamicLinking.md),
 followed as `wasm-ld` writes it.
 
-```c
-os_init();
-os_dylink_add();                                        /* the loader joins the kernel */
-os_dylink_add_library("libui.so", ui_bytes, ui_size);   /* a library, by the name programs need */
-os_task_create(&task, app_bytes, app_size, "main", "app", 0, OS_TASK_PRIORITY_NORMAL);
-```
-
 A library is parsed once, for every process linked with it, and freed
 with the last of them (decision 2): a second task of the program costs
 its memory and state, not the library again.
@@ -24,12 +17,6 @@ A build that does not call `os_dylink_add` has none of this: the linker
 leaves it out, as it leaves out a driver nobody registers.
 
 ## Libraries on a card
-
-```c
-os_fs_mount("/sd", &sd_driver, &sd);
-os_dylink_set_directory("/sd/lib");                     /* libui.so is /sd/lib/libui.so */
-os_task_spawn_path(&task, "/sd/apps/app.wasm", NULL, 0, 0, 0);
-```
 
 A program needing `libui.so` links the file of that name in the
 directory, opened when it links, not before: mapped where the file
@@ -54,23 +41,50 @@ the way drivers are; another way is written the same way, on the same
 functions (wasm-rtos-vm decision 23: `wm_module_imports`,
 `wm_instance_link_function`, `wm_table_set`...).
 
-## On the interpreter alone
+## API
+
+### On the kernel (`os_dylink.h`)
 
 ```c
-DylinkOptions options = {context, find_library, host_resolver, host_context, 0, NULL, store};
-Dylink* process;
-WmResult r = dylink_build(&process, program, &options);   /* made in store and linked, nothing run */
-if (!r)
-    r = dylink_start(process, runtime);                    /* start functions, relocations, constructors */
-WmInstance* app = dylink_instance(process);
-...
-dylink_free(process);
+#define OS_DYLINK_MAX_LIBRARIES 16U            /* libraries os_dylink_add_library keeps at most */
+#define OS_DYLINK_STACK_SIZE (64U * 1024U)     /* the stack in each process's memory, after every module's data */
+#define OS_DYLINK_MAX_FILES 8U                 /* library files open at once */
+
+OsStatus os_dylink_add(void);   /* the loader joins the kernel, after os_init; then tasks of dylink.0 programs link */
+/* A library under the name programs list as needed; the name and bytes stay the caller's while programs use them. */
+OsStatus os_dylink_add_library(const char* name, const uint8_t* bytes, uint32_t size);
+/* The directory of libraries: libui.so is <path>/libui.so, unless added by bytes; NULL forgets it. */
+OsStatus os_dylink_set_directory(const char* path);
 ```
 
-Everything the process makes is in `store`: freeing the store frees the
-process (`dylink_free` first, for dylink's own records). `find_library`
-gives the module of a library by its name, from wherever the host keeps
-it.
+### On the interpreter alone (`dylink.h`)
+
+For a host of its own on `wm.h`: a program and its libraries built into
+one process, nothing run until `dylink_start`.
+
+```c
+typedef struct Dylink Dylink;
+/* A library by its needed name: a module the host keeps, or one it loads in store. */
+typedef WmResult (*DylinkFind)(void* context, WmStore* store, const char* name, WmModule** out);
+typedef struct DylinkOptions
+{
+    void* context;          /* find's */
+    DylinkFind find;
+    WmResolver host;        /* asked first for every function import: a host function, or NULL for the modules' */
+    void* host_context;
+    uint32_t stack_size;    /* the stack in linear memory; 0 for 64 KiB */
+    WmMemory* memory;       /* NULL; or a memory kept from an earlier process of the same modules (swap) */
+    WmStore* store;         /* where the process is made; NULL: one of its own */
+} DylinkOptions;
+
+WmResult    dylink_build(Dylink** out, WmModule* program, const DylinkOptions* options);   /* made and linked */
+WmResult    dylink_start(Dylink* process, WmRuntime* runtime);   /* start functions, relocations, constructors */
+WmInstance* dylink_instance(const Dylink* process);              /* the program's, to call its exports */
+void        dylink_free(Dylink* process);                        /* then free the store */
+```
+
+A program and the library it needs, on the kernel, built and run in CI:
+[rtos/dylink](https://github.com/wasm-rtos/wasm-rtos-examples/tree/main/rtos/dylink) in wasm-rtos-examples.
 
 ## Saving and swapping a linked program
 
