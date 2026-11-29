@@ -67,14 +67,10 @@ WmInstance* app = dylink_instance(process);
 dylink_free(process);
 ```
 
-Everything the process makes is in `store` (wasm-rtos-vm decision 25):
-`dylink_free` frees its own records, and the instances, memory, table and
-globals go with the store (`wm_store_free`), or all but the memory
-(`wm_store_release`). With no store given the process makes one of its
-own, which `dylink_free` frees. `find_library(context, store, name, &out)`
-gives a module it keeps (shared, told of its last instance:
-`wm_module_on_unused`) or one it loads in the store; the process never
-frees a module.
+Everything the process makes is in `store`: freeing the store frees the
+process (`dylink_free` first, for dylink's own records). `find_library`
+gives the module of a library by its name, from wherever the host keeps
+it.
 
 ## Saving and swapping a linked program
 
