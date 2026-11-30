@@ -915,7 +915,7 @@ static WmResult build(State* s, WmModule* program)
         uint32_t size;
         (void)wm_memory_data(s->memory, &size);
         if ((size >> page_log2) < pages && wm_memory_grow(s->memory, pages - (size >> page_log2)) == NONE)
-            return E_MEMORY_SIZE;
+            return E_MEMORY;
     }
     if (!s->table && program_has_table)
     {
