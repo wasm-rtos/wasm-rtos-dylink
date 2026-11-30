@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A program's memory that cannot grow to what dylink.0 asks says "out of
+  memory"; "memory too large" is for a size past the memory's limits.
 - **dylink.0 out of the interpreter and the kernel** (wasm-rtos decision
   16, wasm-rtos-vm decision 23): what was `wm_dylink.c` in wasm-rtos-vm,
   written on its public `wm.h` (`dylink_build`, `dylink_start`,
