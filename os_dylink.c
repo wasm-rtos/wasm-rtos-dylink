@@ -5,9 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if OS_HAS_FS
 #include "fs.h"
-#endif
 
 /* A library added by bytes, and its module while processes are linked with it (decisions 2, 3). */
 typedef struct Library
@@ -23,7 +21,6 @@ static uint32_t g_library_count;
 
 static const char missing[] = "unlinkable: dylink.0 dependency is missing";
 
-#if OS_HAS_FS
 /* A library file open while processes are linked with it (decision 1), shared by its contents, with its module. */
 typedef struct File
 {
@@ -33,7 +30,6 @@ typedef struct File
 
 static File g_files[OS_DYLINK_MAX_FILES];
 static const char* g_directory;
-#endif
 
 /* Set by os_dylink_set_directory: a build that never calls it carries none of the files' code (kernel decision 3). */
 static WmResult (*g_find_file)(WmStore* store, const char* name, WmModule** out);
@@ -45,7 +41,6 @@ static void library_unused(void* context, WmModule* module)
     wm_module_free(module);
 }
 
-#if OS_HAS_FS
 /* ... and a file's, which is closed with it. */
 static void file_unused(void* context, WmModule* module)
 {
@@ -112,7 +107,6 @@ static WmResult find_file(WmStore* store, const char* name, WmModule** out)
     *out = file->module;
     return NULL;
 }
-#endif
 
 /* A library added by bytes, its module loaded by the first process and lent to the rest; or the directory's file. */
 static WmResult find(void* context, WmStore* store, const char* name, WmModule** out)
@@ -192,7 +186,6 @@ OsStatus os_dylink_add_library(const char* name, const uint8_t* bytes, uint32_t 
     return OS_STATUS_OK;
 }
 
-#if OS_HAS_FS
 OsStatus os_dylink_set_directory(const char* path)
 {
     if (path != NULL && (path[0] != '/' || strlen(path) >= OS_FS_PATH_MAX))
@@ -202,4 +195,3 @@ OsStatus os_dylink_set_directory(const char* path)
     g_find_file = path != NULL ? find_file : NULL;
     return OS_STATUS_OK;
 }
-#endif

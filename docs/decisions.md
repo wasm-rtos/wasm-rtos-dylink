@@ -85,7 +85,9 @@ os_task_spawn_path(&task, "/sd/apps/app.wasm", NULL, 0, 0, 0);
   card's.
 - At most `OS_DYLINK_MAX_FILES` (8) library files are open at once; one
   more is unlinkable.
-- Built only with the kernel's file system (`OS_HAS_FS`); `os_dylink.c`
+- Built only with the kernel's file system (`OS_HAS_FS`; since kernel
+  decision 20 the file system is there once a host mounts one, and the
+  flag is gone); `os_dylink.c`
   includes the kernel's `fs.h` for it, as the host does to mount. A build
   that never calls `os_dylink_set_directory` carries none of the files'
   code (it sets the two functions the loader calls), as kernel decision 3
