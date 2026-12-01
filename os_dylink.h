@@ -32,7 +32,6 @@ OsStatus os_dylink_add(void);
  */
 OsStatus os_dylink_add_library(const char* name, const uint8_t* bytes, uint32_t size);
 
-#if OS_HAS_FS
 /* Library files open at once, shared by the processes linked with them. */
 #ifndef OS_DYLINK_MAX_FILES
 #define OS_DYLINK_MAX_FILES 8U
@@ -48,7 +47,6 @@ OsStatus os_dylink_add_library(const char* name, const uint8_t* bytes, uint32_t 
  * it; a new one is for programs linked after.
  */
 OsStatus os_dylink_set_directory(const char* path);
-#endif
 
 #ifdef __cplusplus
 }
