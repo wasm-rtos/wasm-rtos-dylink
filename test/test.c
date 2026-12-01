@@ -418,6 +418,7 @@ static const OsFsDriver g_fs_driver = {fs_stat, fs_open, fs_read, fs_close, fs_r
 static void with_card(void)
 {
     os_init();
+    os_processes_add();
     os_dylink_add();
     os_fs_mount("/sd", &g_fs_driver, NULL);
 }
@@ -544,6 +545,7 @@ static void kernel(const Binary* app)
     OsStatus status = OS_STATUS_OK;
 
     check(os_init() == OS_STATUS_OK && os_dylink_add() == OS_STATUS_OK, "the kernel, and the loader joins it");
+    os_processes_add();
     check(os_dylink_add_library("library.so", g_library.bytes, g_library.size) == OS_STATUS_OK &&
               os_dylink_add_library("library.so", g_library.bytes, g_library.size) == OS_STATUS_INVALID_ARGUMENT,
           "a library by its name; the same name again is refused");
@@ -619,6 +621,7 @@ static void kernel(const Binary* app)
         uint32_t id = 0;
         g_app = app;
         os_init();
+        os_processes_add();
         os_dylink_add();
         sleeper = task_of(app, "app_saved", "sleeper");
         if (sleeper)
@@ -627,6 +630,7 @@ static void kernel(const Binary* app)
               "the whole system saved with a linked task in its work");
         os_shutdown();
         os_init();
+        os_processes_add();
         check(os_dylink_add() == OS_STATUS_OK &&
                   os_system_restore(stream_read, &stream, find_module, NULL, 0U) == OS_STATUS_OK,
               "after the sleep: the kernel, its loader, and the system restored");
@@ -643,6 +647,7 @@ static void kernel(const Binary* app)
         uint32_t whole, result;
         size_t parsed;
         os_init();
+        os_processes_add();
         os_dylink_add();
         check(os_page_store_set(&store) == OS_STATUS_OK, "a page store of 128 frames, 8 of them in RAM");
         fresh = task_of(app, "app_saved", "fresh");
@@ -695,6 +700,7 @@ static void kernel(const Binary* app)
                   "a swapped-out linked task, and the whole system saved");
             os_shutdown();
             os_init();
+            os_processes_add();
             os_dylink_add();
             os_page_store_set(&store);
             check(os_system_restore(stream_read, &stream, find_module, NULL, 0U) == OS_STATUS_OK &&
@@ -711,6 +717,7 @@ static void kernel(const Binary* app)
                              OS_TASK_PRIORITY_NORMAL) != OS_STATUS_OK &&
               missing == NULL,
           "without os_dylink_add the program does not load");
+    os_processes_add();
     os_shutdown();
 }
 
