@@ -7,6 +7,7 @@
  */
 #include "dylink.h"
 #include "os_dylink.h"
+#include "os_internal.h"
 #include "fs.h"
 
 #include <stdio.h>
@@ -721,6 +722,63 @@ static void kernel(const Binary* app)
     os_shutdown();
 }
 
+/* A RAM code store: a library's module gets its image as a program's does (wasm-rtos-vm decision 31). */
+static uint32_t g_code[64U * 1024U / 4U];
+
+static OsStatus code_write(void* context, uint32_t offset, const void* data, uint32_t size)
+{
+    (void)context;
+    memcpy((uint8_t*)g_code + offset, data, size);
+    return OS_STATUS_OK;
+}
+
+/* Whether this interpreter predecodes, so has records to image: not where UBSan makes it too large. */
+static int predecodes(void)
+{
+    /* (module (func)) */
+    static const uint8_t lone[] = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+                                   0x03, 0x02, 0x01, 0x00, 0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b};
+    WmStore* store = wm_store_new(NULL);
+    WmRuntime* runtime = wm_runtime_new(store, 4096U, 16U);
+    WmModule* module = NULL;
+    WmInstance* instance = NULL;
+    int yes = !wm_module_load(&module, NULL, lone, sizeof(lone)) &&
+              !wm_instance_new(&instance, store, module, runtime, NULL, NULL) && !wm_module_predecoded(module);
+    wm_instance_free(instance);
+    wm_module_free(module);
+    wm_runtime_free(runtime);
+    wm_store_free(store);
+    return yes;
+}
+
+static void code_images(const Binary* app)
+{
+    OsCodeStore store = {NULL, (const uint8_t*)g_code, sizeof(g_code), 0U, NULL, code_write};
+    OsCodeStoreStats stats = {0};
+    OsTaskHandle task;
+    if (!predecodes())
+    {
+        printf("SKIP code images: the interpreter runs in place (as with UBSan)\n");
+        return;
+    }
+    memset(g_code, 0, sizeof(g_code));
+    /* library.so stays added by bytes from before: the loader's libraries outlive os_shutdown. */
+    check(os_init() == OS_STATUS_OK && os_dylink_add() == OS_STATUS_OK && os_code_store_add(&store, 1U) == OS_STATUS_OK,
+          "code images: the kernel, the loader and a store");
+    /* Written while the task is there: its modules go with its end. */
+    task = task_of(app, "app_counter", "imaged");
+    check(task && os_schedule() == OS_STATUS_OK && os_task_get_state(task) != OS_TASK_DEAD, "code images: a linked task runs");
+    for (int i = 0; i < 4 && os_code_store_write_pending() == OS_STATUS_OK; ++i)
+        ;
+    check(os_code_store_get_stats(&store, &stats) == OS_STATUS_OK && stats.images == 2U && stats.mapped == 2U,
+          "code images: the program's and the library's are written and mapped");
+    check(run_to_end(task) == 2U, "code images: it goes on from them to its end");
+    check(run_to_end(task_of(app, "app_counter", "mapped")) == 2U && os_code_store_get_stats(&store, &stats) == OS_STATUS_OK &&
+              stats.images == 2U && stats.mapped == 4U && os_code_store_write_pending() == OS_STATUS_NO_READY_TASKS,
+          "code images: a later task maps both, nothing more to write");
+    os_shutdown();
+}
+
 int main(void)
 {
     wm_fast_add();
@@ -736,6 +794,7 @@ int main(void)
     directory(&app);
     kernel(&app);
     bytes_first(&app);
+    code_images(&app);
     check(g_second_by_bytes > 0U && g_second_mapped == g_second_by_bytes && g_second_read == g_second_by_bytes,
           "a second task costs the same with its library by bytes or from a file: neither parses it again");
     free(app.bytes);
