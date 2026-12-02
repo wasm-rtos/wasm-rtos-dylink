@@ -79,7 +79,9 @@ os_task_spawn_path(&task, "/sd/apps/app.wasm", NULL, 0, 0, 0);
   task with the error, as for any task that cannot come back (the
   kernel's rule, unchanged here). Deep sleep the same.
 - **A name is a file name**: a needed name with `/` in it, or `.` or
-  `..`, is not opened in the directory (it cannot leave it).
+  `..`, is not opened in the directory (it cannot leave it). Since
+  decision 4 a program may give a library's path in a section of its own;
+  the needed name stays a file name.
 - **Bytes first**: a library added by bytes under the name is taken
   before the directory's file, so a board can put one in flash over the
   card's.
@@ -359,3 +361,132 @@ them with a store.
   26676 before: the store and the header before each allocation); linked
   from the card in 66 ms, back from swap in 56 ms; the free heap after
   shutdown the same after each run (250220).
+
+## 4. A module says where its libraries are: runtime paths, and an extension
+
+**Decided and built (2026-12-03).** The user: «делаем то с чем умеют все
+работать желательно конечно находить файл если указан точный путь»;
+then «нам надо как то ближе к стандарту двигаться но иметь возможность и
+сделать по своему ток если реально нужно будет не сломав стандарты»; on
+a path in an import's module: «давай сначала сделаем dylink но и от
+нашего метода не откажемся ток я не хочу чтобы метод который не
+используется занимал место в прошивке но и без define».
+
+### Problem
+
+A program could say which library it needs only by file name (decision
+1), and the firmware said where every library is: the ones added by
+bytes and one directory. Two programs could not bring two versions of
+`libui.so`, and a program on the card could not bring its libraries
+along.
+
+### Decision
+
+- **The convention's runtime paths** (`dylink.0`'s `RUNTIME_PATH`, what
+  `wasm-ld -rpath` writes, as ELF's `DT_RUNPATH`):
+
+  ```sh
+  clang -pie app.o libui.so -Wl,-rpath,'$ORIGIN/lib'
+  ```
+
+  For each library a module needs, `dylink.c` looks in that module's
+  runtime paths first: an absolute directory, or `$ORIGIN` (`$ORIGIN/lib`),
+  the directory of the module itself: the program's for its libraries, a
+  library's for its own. Then the library is found by its name, as the
+  host has it. A file there that is not, or does not load, is passed
+  over, as `ld.so` does. Every compiler that links with `wasm-ld` writes
+  it (C and C++ `-Wl,-rpath`, Rust `-C link-arg`, Zig `addRPath`); Emscripten
+  reads it the same way.
+- **The host's places by name**, as a system's library directories:
+  `os_dylink.c` finds a name among the libraries added by bytes (flash),
+  then in the library directory; a path, as the file there.
+- **Where a module is**: the program's path is the one its task was
+  started by (`OsLoader.build` gets it: wasm-rtos decision 16;
+  `DylinkOptions.path` here), NULL for a program given as bytes, whose
+  `$ORIGIN` paths are passed over; a library's, the path it was found at.
+  Back from swap and from a saved system the task has the same path, so
+  the same files are found again.
+- **Our extension, linked only when a host adds it**
+  (`os_dylink_import_paths_add()`, `dylink_import_paths_add()` on the
+  interpreter alone), as the engine's parts are (wasm-rtos-vm decisions
+  29, 30): a function imported from a module whose name ends in `.so`
+  names that library, a path (absolute, or from the importing module's
+  directory) or a name:
+
+  ```c
+  __attribute__((import_module("lib/libui.so"), import_name("ui_draw")))
+  int ui_draw(int x, int y);
+  ```
+
+  The host is asked first, as for every import: a native function of that
+  module's name is the host's, and the library is not needed. The pointer
+  that adds it is not `static`, as `wm_fast` and `wm_paging` are not, so
+  that no compiler calls it straight: a build that never adds it has none
+  of its code (on a Mac, -Os: 460 bytes). A program using it links only on
+  wasm-rtos: the convention has libraries' functions come from `env`.
+- `.` and `..` are never a library's name; a needed name is a file name
+  or a path, never searched for with its directories.
+
+### Why
+
+- The standard part means what the convention says: another runtime
+  links the same `.wasm`, and an import's module stays the name host
+  functions and providers answer to.
+- Each module says where its own libraries are, as ELF and Mach-O have
+  it: a library brought along with its own dependencies finds them
+  beside it, whoever needs it.
+- The host gives places, not lists of libraries: a new library needs no
+  line of firmware.
+- A path given is one open; the search costs a failed look on the card for
+  each place before the file (a few milliseconds on an SD card, once when
+  a program is linked or comes back from swap).
+
+### Instead
+
+- **A section of our own with the paths** (`wasm-rtos.libraries`, written
+  by a macro): built, then taken out once the convention's runtime paths
+  were found to do the same with no agreement of ours.
+- **The program's directory searched always**, as Windows does: not in
+  the convention; a module that wants it says `-rpath '$ORIGIN'`.
+- **A key of the kernel's `wasm-rtos.app` section**: ABI 1.9, for something
+  only this loader reads.
+- **A path for each library from the firmware**
+  (`os_dylink_add_library_path`): neither ELF, Mach-O nor Windows has the
+  system name files; the directory already does it.
+- **Libraries in flash as files of a file system**: one way for all, but
+  a board with flash only would carry a file system for them.
+- **A program setting other programs' libraries (ABI 1.9) or opening
+  libraries while it runs**: decision 1 left them for later.
+
+### Steps
+
+| # | What | Where | Status |
+|---|---|---|---|
+| 1 | `OsLoader.build` gets the program's path, set before the task is built | wasm-rtos (`os.h`, `os.c`, `task.c`) | done |
+| 2 | Runtime paths, `$ORIGIN`, each module's location; the extension behind a pointer | `dylink.c`, `dylink.h` | done |
+| 3 | The host's places by name; a path as the file | `os_dylink.c`, `os_dylink.h` | done |
+| 4 | Tests | `test/` | done |
+| 5 | Boards | board tests | |
+
+### Checks
+
+- `test/build.sh` builds, as any project would: `program_rpath.wasm`
+  (`-rpath '$ORIGIN/lib'`), `program_rpath_absolute.wasm` (`-rpath /sd/x`),
+  both linked with `library.so` and importing from `env`;
+  `program_import_path.wasm` (`import_module("lib/library.so")`, nothing
+  linked); `program_chain.wasm` needing `mid.so` (`-rpath '$ORIGIN/lib'`),
+  which needs `dep.so` (`-rpath '$ORIGIN'`). The files built before are the
+  same bytes.
+- On a card in RAM: `$ORIGIN/lib` from the program's directory; an
+  absolute runtime path; `mid.so` finding `dep.so` beside it; the import's
+  module meaning nothing until the extension is added, then
+  `lib/library.so` from the program's directory; no file where they say,
+  each found by its name in the library directory; a program given as
+  bytes, by the name; swapped out and back, the same file again; no
+  library directory, runtime paths still found; and a native function of
+  the import's module taken before the library, which is not opened. 11
+  checks, 84 in all in each build (79 with UBSan, where code images are
+  skipped).
+- Broken on purpose: runtime paths not read (seven fail); the kernel
+  giving no path (seven); a library's location not kept (the chain); the
+  host not asked first by the extension (the native function).

@@ -24,7 +24,9 @@ extern "C" {
 typedef struct Dylink Dylink;
 
 /*
- * Finds a library the program needs (a dylink.0 "needed" name), loaded:
+ * Finds a library the program needs, loaded: by a dylink.0 "needed" name,
+ * or by a path where a module's runtime paths say (decision 4), passed
+ * over when it gives nothing there; then by the name. Loaded:
  * a module the finder keeps (one of the engine's, shared by processes, that
  * tells it when its last instance goes: wm_module_on_unused), or one it
  * loads in store for this process alone (wm_module_load_in), freed with it.
@@ -61,7 +63,20 @@ typedef struct DylinkOptions
      * which dylink_free frees.
      */
     WmStore* store;
+    /*
+     * Where the program is (a file's path), or NULL: its "$ORIGIN", the
+     * directory its runtime paths and its relative paths start from.
+     */
+    const char* path;
 } DylinkOptions;
+
+/*
+ * An extension of ours (decision 4), there once a host calls it: a function
+ * imported from a module whose name ends in ".so", that the host does not
+ * give, is that library's (import_module("lib/libui.so") in C); a path is
+ * found as one in "needed". Programs that use it link only here.
+ */
+void dylink_import_paths_add(void);
 
 /* Whether the module has a dylink.0 section. */
 int dylink_is(const WmModule* module);

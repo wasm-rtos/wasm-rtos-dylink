@@ -27,7 +27,8 @@ enum
     MEM_INFO = 1,
     NEEDED = 2,
     EXPORT_INFO = 3,
-    IMPORT_INFO = 4
+    IMPORT_INFO = 4,
+    RUNTIME_PATH = 5
 };
 
 enum
@@ -65,12 +66,17 @@ typedef struct Metadata
     uint32_t export_count;
     Info* imports;
     uint32_t import_count;
+    /* Directories its needed libraries are looked for in, first ($ORIGIN: the module's own): decision 4. */
+    char** runtime_paths;
+    uint32_t runtime_path_count;
 } Metadata;
 
 /* A module of the program: where its data and table entries go, and how its function imports are bound. */
 typedef struct Object
 {
     char* name;
+    /* Where it was found (the program's: the options'), NULL when found by name: its $ORIGIN. */
+    char* path;
     WmModule* module;
     WmInstance* instance;
     Metadata meta;
@@ -190,6 +196,16 @@ static int read_string(Reader* r, char** out)
     return *out != NULL;
 }
 
+/* A count and that many strings, as the needed libraries and the runtime paths are. */
+static int read_strings(Reader* r, char*** out, uint32_t* count)
+{
+    int ok = read_u32(r, count) && *count <= (uint32_t)(r->end - r->p) &&
+             (*out = (char**)allocate(((size_t)*count + 1u) * sizeof(char*))) != NULL;
+    for (uint32_t i = 0; ok && i < *count; ++i)
+        ok = read_string(r, &(*out)[i]);
+    return ok;
+}
+
 static void free_infos(Info* infos, uint32_t count)
 {
     for (uint32_t i = 0; infos && i < count; ++i)
@@ -205,6 +221,9 @@ static void free_metadata(Metadata* m)
     for (uint32_t i = 0; m->needed && i < m->needed_count; ++i)
         release(m->needed[i]);
     release(m->needed);
+    for (uint32_t i = 0; m->runtime_paths && i < m->runtime_path_count; ++i)
+        release(m->runtime_paths[i]);
+    release(m->runtime_paths);
     free_infos(m->exports, m->export_count);
     free_infos(m->imports, m->import_count);
     memset(m, 0, sizeof(*m));
@@ -246,15 +265,11 @@ static WmResult parse_section(Metadata* m, Reader* r)
                 ok = read_u32(&sub, &m->memory_size) && read_u32(&sub, &m->memory_align) &&
                      read_u32(&sub, &m->table_size) && read_u32(&sub, &m->table_align);
                 break;
-            case NEEDED:
-                ok = read_u32(&sub, &m->needed_count) && m->needed_count <= (uint32_t)(sub.end - sub.p) &&
-                     (m->needed = (char**)allocate(((size_t)m->needed_count + 1u) * sizeof(char*))) != NULL;
-                for (uint32_t i = 0; ok && i < m->needed_count; ++i)
-                    ok = read_string(&sub, &m->needed[i]);
-                break;
+            case NEEDED: ok = read_strings(&sub, &m->needed, &m->needed_count); break;
+            case RUNTIME_PATH: ok = read_strings(&sub, &m->runtime_paths, &m->runtime_path_count); break;
             case EXPORT_INFO: ok = read_infos(&sub, 0, &m->exports, &m->export_count); break;
             case IMPORT_INFO: ok = read_infos(&sub, 1, &m->imports, &m->import_count); break;
-            /* Runtime paths and the rest mean nothing here. */
+            /* The rest means nothing here. */
             default: sub.p = sub.end;
         }
         if (!ok || sub.p != sub.end)
@@ -512,6 +527,52 @@ static int find_dependency(State* s, const char* name)
     return -1;
 }
 
+/*
+ * The extension (decision 4), there once a host adds it: a function imported from a module whose name ends
+ * in ".so", and that the host did not give, is that library's; the name may be a path, as in "needed".
+ */
+static WmResult add_imported(State* s, Metadata* m, const WmModule* module)
+{
+    WmExternType t;
+    for (uint32_t i = 0; i < wm_module_imports(module, i, &t); ++i)
+    {
+        uint32_t k = 0;
+        char** needed;
+        WmExtern host;
+        if (t.kind != WM_EXTERN_FUNC || t.module_length < 4u || memcmp(t.module + t.module_length - 3u, ".so", 3u))
+            continue;
+        /* The host's, a native function of that module's name: no library. */
+        host.as.func = NULL;
+        if (s->options && s->options->host &&
+            !s->options->host(s->options->host_context, t.module, t.module_length, t.name, t.name_length,
+                              WM_EXTERN_FUNC, &host) &&
+            host.as.func)
+            continue;
+        while (k < m->needed_count &&
+               !(strlen(m->needed[k]) == t.module_length && !memcmp(m->needed[k], t.module, t.module_length)))
+            ++k;
+        if (k < m->needed_count)
+            continue;
+        if (!(needed = (char**)grow(m->needed, ((size_t)m->needed_count + 2u) * sizeof(char*))))
+            return E_MEMORY;
+        m->needed = needed;
+        needed[m->needed_count + 1u] = NULL;
+        if (!(needed[m->needed_count] = copy_name(t.module, t.module_length)))
+            return E_MEMORY;
+        ++m->needed_count;
+    }
+    return NULL;
+}
+
+/*
+ * Not static, as the engine's wm_fast and wm_paging are not: a compiler that saw every store to it here
+ * would call add_imported straight, and link it into every build.
+ */
+extern WmResult (*dylink_import_paths)(State* s, Metadata* m, const WmModule* module);
+WmResult (*dylink_import_paths)(State* s, Metadata* m, const WmModule* module);
+
+void dylink_import_paths_add(void) { dylink_import_paths = add_imported; }
+
 static WmResult add_object(State* s, const char* name, WmModule* module, int is_main, uint32_t* index)
 {
     Object* o;
@@ -544,7 +605,75 @@ static WmResult add_object(State* s, const char* name, WmModule* module, int is_
     if (!(o->name = copy_name(name, (uint32_t)strlen(name))) ||
         !(o->bound = (uint8_t*)allocate((size_t)o->func_imports + 1u)))
         return E_MEMORY;
-    return parse_section(&o->meta, &section);
+    {
+        WmResult result = parse_section(&o->meta, &section);
+        return result || !dylink_import_paths ? result : dylink_import_paths(s, &o->meta, module);
+    }
+}
+
+/* dir, then name, one '/' between: a record of the process's, or NULL. */
+static char* join(const char* dir, size_t dir_length, const char* name)
+{
+    size_t length = strlen(name);
+    char* path = (char*)allocate(dir_length + length + 2u);
+    if (path)
+    {
+        memcpy(path, dir, dir_length);
+        path[dir_length] = '/';
+        memcpy(path + dir_length + 1u, name, length);
+    }
+    return path;
+}
+
+/* The finder's module at path, or NULL: a file not there, or not one that loads, is passed over as ld.so does. */
+static WmModule* find_at(State* s, char* path)
+{
+    WmModule* module = NULL;
+    if (path && (s->options->find(s->options->context, s->store, path, &module) || !module))
+        module = NULL;
+    return module;
+}
+
+/*
+ * A library o needs (decision 4): where o's runtime paths say, "$ORIGIN" o's own directory, or, for a name
+ * that is a path, there (relative: from o's directory); then by its file name, as the finder has it.
+ * *path is where it was found, NULL by name.
+ */
+static WmResult locate(State* s, uint32_t index, const char* needed, WmModule** out, char** path)
+{
+    const Object* o = &s->objects[index];
+    const char* slash = strrchr(needed, '/');
+    const char* last = o->path ? strrchr(o->path, '/') : NULL;
+    size_t origin = last ? (size_t)(last - o->path) : 0u;
+    *out = NULL;
+    *path = NULL;
+    if (slash)
+    {
+        if (needed[0] == '/')
+            *path = copy_name(needed, (uint32_t)strlen(needed));
+        else if (last)
+            *path = join(o->path, origin, needed);
+        if (!(*out = find_at(s, *path)))
+            release(*path), *path = NULL;
+    }
+    for (uint32_t i = 0; !*out && !slash && i < o->meta.runtime_path_count; ++i)
+    {
+        const char* dir = o->meta.runtime_paths[i];
+        if (!strncmp(dir, "$ORIGIN", 7u) && (dir[7] == '/' || dir[7] == '\0'))
+        {
+            /* "$ORIGIN/lib": o's directory and the rest. */
+            char* where = last ? join(o->path, origin, dir[7] ? dir + 8 : "") : NULL;
+            *path = where ? join(where, strlen(where) - (dir[7] ? 0u : 1u), needed) : NULL;
+            release(where);
+        }
+        else if (dir[0] == '/')
+            *path = join(dir, strlen(dir), needed);
+        if (!(*out = find_at(s, *path)))
+            release(*path), *path = NULL;
+    }
+    if (*out)
+        return NULL;
+    return s->options->find(s->options->context, s->store, slash ? slash + 1 : needed, out);
 }
 
 /* Every library the program needs, through the embedder's finder. A cycle is fine: symbols come later. */
@@ -562,10 +691,11 @@ static WmResult collect(State* s, uint32_t index)
         if (found < 0)
         {
             WmModule* module = NULL;
+            char* path = NULL;
             if (!s->options || !s->options->find)
                 return E_MISSING;
             /* A module of the finder's, or one it loaded in the store: never freed here. */
-            if ((result = s->options->find(s->options->context, s->store, needed, &module)))
+            if ((result = locate(s, index, needed, &module, &path)))
                 return result;
             if (!module)
                 return E_MISSING;
@@ -574,9 +704,11 @@ static WmResult collect(State* s, uint32_t index)
                 if (s->objects[k].module == module)
                     found = (int)k;
             if (found >= 0)
-                dependency = (uint32_t)found;
+                dependency = (uint32_t)found, release(path);
             else if ((result = add_object(s, needed, module, 0, &dependency)))
-                return result;
+                return release(path), result;
+            else
+                s->objects[dependency].path = path;
         }
         else
             dependency = (uint32_t)found;
@@ -818,7 +950,12 @@ static WmResult build(State* s, WmModule* program)
     WmResult result;
     Object* main;
 
-    if ((result = add_object(s, "main", program, 1, &main_index)) || (result = collect(s, main_index)))
+    if ((result = add_object(s, "main", program, 1, &main_index)))
+        return result;
+    if (s->options && s->options->path &&
+        !(s->objects[main_index].path = copy_name(s->options->path, (uint32_t)strlen(s->options->path))))
+        return E_MEMORY;
+    if ((result = collect(s, main_index)))
         return result;
     if (!(s->order = (uint32_t*)allocate(s->count * sizeof(uint32_t))))
         return E_MEMORY;
@@ -1003,6 +1140,7 @@ void dylink_free(Dylink* s)
         Object* o = &s->objects[i];
         free_metadata(&o->meta);
         release(o->name);
+        release(o->path);
         release(o->bound);
     }
     own = s->owns_store ? s->store : NULL;

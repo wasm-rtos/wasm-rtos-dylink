@@ -355,14 +355,14 @@ typedef struct TestFile
 
 static struct
 {
-    TestFile files[2];
+    TestFile files[12];
     int maps;
     uint32_t whole_reads;
 } g_fs;
 
 static TestFile* fs_file(const char* path)
 {
-    for (uint32_t i = 0; i < 2U; ++i)
+    for (uint32_t i = 0; i < 12U; ++i)
         if (g_fs.files[i].name && strcmp(g_fs.files[i].name, path) == 0)
             return &g_fs.files[i];
     return NULL;
@@ -722,6 +722,105 @@ static void kernel(const Binary* app)
     os_shutdown();
 }
 
+/* Decision 4: where a program says its library is, by its runtime paths or, by our extension, its imports. */
+static Binary g_rpath, g_rpath_absolute, g_import_path, g_chain, g_mid, g_dep;
+
+/* A process started by its path, run to its end: 1 when it ended without an error. */
+static int spawned(const char* path)
+{
+    OsTaskHandle task = NULL;
+    OsStatus status = OS_STATUS_OK;
+    if (os_task_spawn_path(&task, path, NULL, 0, 0, 0) != OS_STATUS_OK)
+        return 0;
+    for (uint32_t i = 0; status == OS_STATUS_OK && i < 4000U && os_task_get_state(task) != OS_TASK_DEAD; ++i)
+        status = os_schedule();
+    return os_task_get_state(task) == OS_TASK_DEAD && os_task_get_exit_code(task) == 0U;
+}
+
+/* A native function under the module a program names a library by: the host is asked first, as for any import. */
+static OS_HOST_FUNCTION(native_increment)
+{
+    OS_HOST_RETURNS(uint32_t);
+    (void)runtime;
+    (void)os_host_user;
+    (void)os_host_memory;
+    OS_HOST_RETURN(40U);
+}
+
+static const OsImport g_native[] = {{"library_increment", "i()", native_increment}};
+static OsImports g_native_imports = OS_IMPORTS("lib/library.so", g_native);
+
+static void paths(void)
+{
+    TestFile* shared = &g_fs.files[0];
+    TestFile* beside = &g_fs.files[2];
+    TestFile* absolute = &g_fs.files[4];
+    TestFile* imported = &g_fs.files[6];
+    OsTaskHandle task = NULL;
+    memset(&g_fs, 0, sizeof(g_fs));
+    g_fs.files[0] = (TestFile){"lib/library.so", g_library.bytes, g_library.size, 0U};
+    g_fs.files[1] = (TestFile){"apps/game/game.wasm", g_rpath.bytes, g_rpath.size, 0U};
+    g_fs.files[2] = (TestFile){"apps/game/lib/library.so", g_library.bytes, g_library.size, 0U};
+    g_fs.files[3] = (TestFile){"apps/abs.wasm", g_rpath_absolute.bytes, g_rpath_absolute.size, 0U};
+    g_fs.files[4] = (TestFile){"x/library.so", g_library.bytes, g_library.size, 0U};
+    g_fs.files[5] = (TestFile){"apps/imp/imp.wasm", g_import_path.bytes, g_import_path.size, 0U};
+    g_fs.files[6] = (TestFile){"apps/imp/lib/library.so", g_library.bytes, g_library.size, 0U};
+    g_fs.files[7] = (TestFile){"apps/chain/chain.wasm", g_chain.bytes, g_chain.size, 0U};
+    g_fs.files[8] = (TestFile){"apps/chain/lib/mid.so", g_mid.bytes, g_mid.size, 0U};
+    g_fs.files[9] = (TestFile){"apps/chain/lib/dep.so", g_dep.bytes, g_dep.size, 0U};
+    with_card();
+    os_dylink_set_directory("/sd/lib");
+
+    check(spawned("/sd/apps/game/game.wasm") && beside->opens == 1U && shared->opens == 0U,
+          "paths: the runtime path $ORIGIN/lib, from the program's directory");
+    check(spawned("/sd/apps/abs.wasm") && absolute->opens == 1U && shared->opens == 0U,
+          "paths: an absolute runtime path, that directory");
+    check(spawned("/sd/apps/chain/chain.wasm") && g_fs.files[8].opens == 1U && g_fs.files[9].opens == 1U,
+          "paths: a library's own runtime path $ORIGIN is its directory: mid.so finds dep.so beside it");
+    check(!spawned("/sd/apps/imp/imp.wasm") && imported->opens == 0U,
+          "paths: an import's module that is a path means nothing until the extension is added");
+    os_dylink_import_paths_add();
+    check(spawned("/sd/apps/imp/imp.wasm") && imported->opens == 1U && shared->opens == 0U,
+          "paths: with the extension, the import's module lib/library.so, from the program's directory");
+    beside->name = NULL;
+    absolute->name = NULL;
+    imported->name = NULL;
+    check(spawned("/sd/apps/game/game.wasm") && spawned("/sd/apps/abs.wasm") && spawned("/sd/apps/imp/imp.wasm") &&
+              shared->opens == 3U,
+          "paths: no file where they say: found by the file's name in the library directory");
+    check(os_task_create(&task, g_rpath.bytes, g_rpath.size, "app_main", "bytes", 64U * 1024U,
+                         OS_TASK_PRIORITY_NORMAL) == OS_STATUS_OK &&
+              run_to_end(task) == 2U && shared->opens == 4U,
+          "paths: a program given as bytes has no $ORIGIN: found by the name");
+    {
+        /* Back from swap the task is built again with its path: the same file. */
+        static const OsPageStore store = {NULL, SLOTS, 8U, slot_write, slot_read, NULL, NULL, NULL, NULL, NULL};
+        beside->name = "apps/game/lib/library.so";
+        check(os_page_store_set(&store) == OS_STATUS_OK &&
+                  os_task_spawn_path(&task, "/sd/apps/game/game.wasm", NULL, 0, 0, 0) == OS_STATUS_OK &&
+                  os_task_swap_out(task) == OS_STATUS_OK && os_task_swap_in(task) == OS_STATUS_OK &&
+                  beside->opens == 3U,
+              "paths: swapped out and back, its library is opened again where its runtime path says");
+        os_task_delete(task);
+    }
+    os_dylink_set_directory(NULL);
+    check(spawned("/sd/apps/game/game.wasm") && beside->opens == 4U,
+          "paths: with no library directory, runtime paths still find files");
+    beside->name = NULL;
+    check(!spawned("/sd/apps/game/game.wasm"), "paths: with no file and no directory, the program does not load");
+    {
+        /* A native function of that module's name is the host's: the library is not even opened. */
+        uint32_t opens = shared->opens + imported->opens;
+        check(os_import_add(&g_native_imports) == OS_STATUS_OK &&
+                  os_task_create(&task, g_import_path.bytes, g_import_path.size, "app_main", "native", 64U * 1024U,
+                                 OS_TASK_PRIORITY_NORMAL) == OS_STATUS_OK &&
+                  run_to_end(task) == 40U && shared->opens + imported->opens == opens,
+              "paths: the host's native function of that module's name is taken before the library");
+        os_task_delete(task);
+    }
+    os_shutdown();
+}
+
 /* A RAM code store: a library's module gets its image as a program's does (wasm-rtos-vm decision 31). */
 static uint32_t g_code[64U * 1024U / 4U];
 
@@ -785,13 +884,17 @@ int main(void)
     Binary app;
     wm_set_allocator(counted);
     if (!load("test/program.wasm", &app) || !load("test/library.so", &g_library) ||
-        !load("test/program_import.wasm", &g_import))
+        !load("test/program_import.wasm", &g_import) || !load("test/program_rpath.wasm", &g_rpath) ||
+        !load("test/program_rpath_absolute.wasm", &g_rpath_absolute) || !load("test/program_import_path.wasm", &g_import_path) ||
+        !load("test/program_chain.wasm", &g_chain) || !load("test/mid.so", &g_mid) || !load("test/dep.so", &g_dep))
     {
         printf("FAIL the test's program and library (test/build.sh)\n");
         return 1;
     }
     alone(&app);
     directory(&app);
+    /* Before kernel() adds library.so by bytes: the search's last place is then the library directory. */
+    paths();
     kernel(&app);
     bytes_first(&app);
     code_images(&app);
@@ -800,6 +903,12 @@ int main(void)
     free(app.bytes);
     free(g_library.bytes);
     free(g_import.bytes);
+    free(g_rpath.bytes);
+    free(g_rpath_absolute.bytes);
+    free(g_import_path.bytes);
+    free(g_chain.bytes);
+    free(g_mid.bytes);
+    free(g_dep.bytes);
     printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures != 0;
 }

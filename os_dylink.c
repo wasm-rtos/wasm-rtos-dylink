@@ -32,7 +32,7 @@ static File g_files[OS_DYLINK_MAX_FILES];
 static const char* g_directory;
 
 /* Set by os_dylink_set_directory: a build that never calls it carries none of the files' code (kernel decision 3). */
-static WmResult (*g_find_file)(WmStore* store, const char* name, WmModule** out);
+static WmResult (*g_open_file)(const char* path, WmModule** out);
 
 /* The last instance of a library's module went (every process linked with it freed): the module goes. */
 static void library_unused(void* context, WmModule* module)
@@ -50,30 +50,14 @@ static void file_unused(void* context, WmModule* module)
     os_fs_image_close(&file->image);
 }
 
-/* Not "", ".", ".." nor a path: a name stays inside the directory. */
-static int is_file_name(const char* name)
+/* The file at path: an open one of the same contents, or opened now; its module lent. */
+static WmResult open_file(const char* path, WmModule** out)
 {
-    return name[0] != '\0' && strchr(name, '/') == NULL && strcmp(name, ".") != 0 && strcmp(name, "..") != 0;
-}
-
-/* The directory's file of that name: an open one of the same contents, or opened now; its module lent. */
-static WmResult find_file(WmStore* store, const char* name, WmModule** out)
-{
-    char path[OS_FS_PATH_MAX];
-    size_t directory = strlen(g_directory), length = strlen(name);
-    int slash = directory == 0U || g_directory[directory - 1U] != '/';
     OsFsStat stat;
     File* file = NULL;
     File* free_file = NULL;
     WmResult result;
 
-    (void)store;
-    if (!is_file_name(name) || directory + (size_t)slash + length >= sizeof(path))
-        return missing;
-    memcpy(path, g_directory, directory);
-    if (slash)
-        path[directory] = '/';
-    memcpy(path + directory + (size_t)slash, name, length + 1U);
     if (os_fs_stat(path, &stat) != OS_STATUS_OK || stat.type != OS_FS_TYPE_FILE)
         return missing;
 
@@ -108,11 +92,30 @@ static WmResult find_file(WmStore* store, const char* name, WmModule** out)
     return NULL;
 }
 
-/* A library added by bytes, its module loaded by the first process and lent to the rest; or the directory's file. */
-static WmResult find(void* context, WmStore* store, const char* name, WmModule** out)
+/* Not "", ".", ".." nor a path: a name stays inside the directory. */
+static int is_file_name(const char* name)
 {
-    (void)context;
-    *out = NULL;
+    return name[0] != '\0' && strchr(name, '/') == NULL && strcmp(name, ".") != 0 && strcmp(name, "..") != 0;
+}
+
+/* The directory's file of that name; missing when there is none. */
+static WmResult open_in(const char* directory, const char* name, WmModule** out)
+{
+    char path[OS_FS_PATH_MAX];
+    size_t length = strlen(directory), name_length = strlen(name);
+    int slash = length == 0U || directory[length - 1U] != '/';
+    if (length + (size_t)slash + name_length >= sizeof(path))
+        return missing;
+    memcpy(path, directory, length);
+    if (slash)
+        path[length] = '/';
+    memcpy(path + length + (size_t)slash, name, name_length + 1U);
+    return g_open_file(path, out);
+}
+
+/* A library added by bytes under that name, its module loaded by the first process and lent to the rest. */
+static WmResult find_bytes(const char* name, WmModule** out)
+{
     for (uint32_t i = 0; i < g_library_count; ++i)
     {
         Library* library = &g_libraries[i];
@@ -131,13 +134,31 @@ static WmResult find(void* context, WmStore* store, const char* name, WmModule**
         *out = library->module;
         return NULL;
     }
-    if (g_find_file != NULL)
-        return g_find_file(store, name, out);
     return missing;
 }
 
-static WmResult build(void* context, WmStore* store, WmModule* program, WmMemory* memory, WmResolver host,
-                      void* host_context, void** out_process, WmInstance** out_instance)
+/*
+ * A library by a path (decision 4: dylink.c tries where runtime paths say) or by its name: the bytes added under
+ * it, then the library directory. NULL with *out NULL when it is not there.
+ */
+static WmResult find(void* context, WmStore* store, const char* name, WmModule** out)
+{
+    WmResult result;
+    (void)context;
+    (void)store;
+    *out = NULL;
+    if (name[0] == '/')
+        return g_open_file != NULL ? g_open_file(name, out) : missing;
+    if (!is_file_name(name))
+        return missing;
+    result = find_bytes(name, out);
+    if (result == missing && g_open_file != NULL && g_directory != NULL)
+        result = open_in(g_directory, name, out);
+    return result;
+}
+
+static WmResult build(void* context, WmStore* store, WmModule* program, const char* path, WmMemory* memory,
+                      WmResolver host, void* host_context, void** out_process, WmInstance** out_instance)
 {
     DylinkOptions options;
     Dylink* process = NULL;
@@ -155,6 +176,8 @@ static WmResult build(void* context, WmStore* store, WmModule* program, WmMemory
     options.host = host;
     options.host_context = host_context;
     options.stack_size = OS_DYLINK_STACK_SIZE;
+    /* Where the program's runtime paths start from ($ORIGIN), when it was started by its path. */
+    options.path = path;
     result = dylink_build(&process, program, &options);
     *out_process = process;
     *out_instance = process != NULL ? dylink_instance(process) : NULL;
@@ -169,6 +192,8 @@ static void release(void* process) { dylink_free((Dylink*)process); }
 static const OsLoader g_loader = {build, start, release, NULL};
 
 OsStatus os_dylink_add(void) { return os_loader_add(&g_loader); }
+
+void os_dylink_import_paths_add(void) { dylink_import_paths_add(); }
 
 OsStatus os_dylink_add_library(const char* name, const uint8_t* bytes, uint32_t size)
 {
@@ -191,7 +216,8 @@ OsStatus os_dylink_set_directory(const char* path)
     if (path != NULL && (path[0] != '/' || strlen(path) >= OS_FS_PATH_MAX))
         return OS_STATUS_INVALID_ARGUMENT;
     g_directory = path;
-    /* Files stay open while processes linked before use them; each closes with its last instance. */
-    g_find_file = path != NULL ? find_file : NULL;
+    /* Files stay open while processes linked before use them; each closes with its last instance. Once
+     * called, paths and the program's directory are looked at too (decision 4), with a directory or not. */
+    g_open_file = open_file;
     return OS_STATUS_OK;
 }
