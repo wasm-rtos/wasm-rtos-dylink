@@ -723,6 +723,7 @@ static void kernel(const Binary* app)
 
 int main(void)
 {
+    wm_fast_add();
     Binary app;
     wm_set_allocator(counted);
     if (!load("test/program.wasm", &app) || !load("test/library.so", &g_library) ||
