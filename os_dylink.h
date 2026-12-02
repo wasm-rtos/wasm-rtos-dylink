@@ -39,14 +39,25 @@ OsStatus os_dylink_add_library(const char* name, const uint8_t* bytes, uint32_t 
 /*
  * The directory of libraries (decision 1): a program, or a library, needing
  * libui.so gets <path>/libui.so, unless a library was added by bytes under
- * that name. The file is opened when a program links it, mapped where the
- * file system can (run in place) and read into RAM otherwise; processes
- * linked with a file of the same contents share it and its module, closed
- * with the module's last instance (every process swapped out or ended). A needed name with '/' in it, "."
- * or ".." is not opened. The path, absolute, stays the caller's; NULL forgets
- * it; a new one is for programs linked after.
+ * that name; before both, where its runtime paths say (decision 4: clang
+ * -Wl,-rpath,'$ORIGIN/lib', "$ORIGIN" the directory of the module that
+ * needs it). Once called, library files are opened at all: the directory's
+ * and those paths; NULL then leaves no directory. The file is opened when a
+ * program links it, mapped where the file system can (run in place) and
+ * read into RAM otherwise; processes linked with a file of the same
+ * contents share it and its module, closed with the module's last instance
+ * (every process swapped out or ended). A name "", "." or ".." is not
+ * opened. The path, absolute, stays the caller's; a new one is for
+ * programs linked after.
  */
 OsStatus os_dylink_set_directory(const char* path);
+/*
+ * An extension of ours (decision 4), linked only when called: a program
+ * may name a library by the module of its imports, a path or a name ending
+ * in ".so" (import_module("lib/libui.so")), when the host has no such
+ * function. Such a program links only on wasm-rtos.
+ */
+void os_dylink_import_paths_add(void);
 
 #ifdef __cplusplus
 }

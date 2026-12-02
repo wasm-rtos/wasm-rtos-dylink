@@ -19,4 +19,20 @@ if "$LD" --help 2>&1 | grep -- '--experimental-pic' >/dev/null; then pic+=(--exp
 "$LD" -m wasm32 ${pic[@]+"${pic[@]}"} --pie --no-entry --import-memory --export=app_main --export=app_name_char \
     --export=app_struct --export=app_callback --export=app_counter --export=app_work_only --export=app_saved --export=_start \
     -o program_import.wasm program.o library.so
-rm -f library.o program.o
+# Programs that say where their library is (decision 4): runtime paths, relative to the program and absolute.
+"$CC" --target=wasm32 -nostdlib -fPIC -O0 -c program_paths.c -o program_paths.o
+"$LD" -m wasm32 ${pic[@]+"${pic[@]}"} --pie --no-entry --export=app_main --export=_start -rpath '$ORIGIN/lib' \
+    -o program_rpath.wasm program_paths.o library.so
+"$LD" -m wasm32 ${pic[@]+"${pic[@]}"} --pie --no-entry --export=app_main --export=_start -rpath /sd/x \
+    -o program_rpath_absolute.wasm program_paths.o library.so
+# ... and by our extension, the path as the import's module, linked with nothing.
+"$CC" --target=wasm32 -nostdlib -fPIC -O0 -DIMPORT_PATH='"lib/library.so"' -c program_paths.c -o program_paths.o
+"$LD" -m wasm32 ${pic[@]+"${pic[@]}"} --pie --no-entry --unresolved-symbols=import-dynamic --export=app_main \
+    --export=_start -o program_import_path.wasm program_paths.o
+# A chain: the program's runtime path finds mid.so, mid.so's own ($ORIGIN, its directory) finds dep.so.
+for part in 0 1 2; do "$CC" --target=wasm32 -nostdlib -fPIC -O0 -DCHAIN=$part -c chain.c -o chain$part.o; done
+"$LD" -m wasm32 ${pic[@]+"${pic[@]}"} --shared --no-entry --export=dep_value -o dep.so chain0.o
+"$LD" -m wasm32 ${pic[@]+"${pic[@]}"} --shared --no-entry --export=mid_value -rpath '$ORIGIN' -o mid.so chain1.o dep.so
+"$LD" -m wasm32 ${pic[@]+"${pic[@]}"} --pie --no-entry --export=app_main --export=_start -rpath '$ORIGIN/lib' \
+    -o program_chain.wasm chain2.o mid.so
+rm -f library.o program.o program_paths.o chain0.o chain1.o chain2.o

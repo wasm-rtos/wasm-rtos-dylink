@@ -18,8 +18,15 @@ leaves it out, as it leaves out a driver nobody registers.
 
 ## Libraries on a card
 
-A program needing `libui.so` links the file of that name in the
-directory, opened when it links, not before: mapped where the file
+A module says where its libraries are as the convention has it: its
+runtime paths (`clang -pie ... -Wl,-rpath,'$ORIGIN/lib'`, `$ORIGIN` the
+module's own directory, a library's too) are looked in first; then a
+library is found by its name, among those added by bytes, then in the
+library directory (decision 4). By an extension a host adds
+(`os_dylink_import_paths_add()`, nothing linked without it), a program may
+instead name a library by its imports' module
+(`import_module("lib/libui.so")`); the host is still asked first for every
+import. A library from the directory is linked as the file there, opened when it links, not before: mapped where the file
 system can (a library in flash runs in place), read into RAM otherwise.
 Processes linked with a file of the same contents share one copy and
 one parsed module of it; a process holds them until it is freed, so a
@@ -27,7 +34,7 @@ swapped-out task holds none, and reads it again when it comes back. A file chang
 is not the one saved and is refused. A library added by bytes under the
 name is taken before the directory's file. A new `.so` on the card needs
 no line of firmware; a build that never sets a directory carries none of
-this (docs/decisions.md, decision 1).
+the files' code, and finds no library in a file (decisions 1, 4).
 
 ## What it is made of
 
@@ -53,8 +60,13 @@ functions (wasm-rtos-vm decision 23: `wm_module_imports`,
 OsStatus os_dylink_add(void);   /* the loader joins the kernel, after os_init; then tasks of dylink.0 programs link */
 /* A library under the name programs list as needed; the name and bytes stay the caller's while programs use them. */
 OsStatus os_dylink_add_library(const char* name, const uint8_t* bytes, uint32_t size);
-/* The directory of libraries: libui.so is <path>/libui.so, unless added by bytes; NULL forgets it. */
+/*
+ * Library files, and their directory: libui.so is <path>/libui.so unless a module's runtime path (-rpath,
+ * $ORIGIN) has it first, or it was added by bytes. Once called, files are opened; NULL leaves no directory.
+ */
 OsStatus os_dylink_set_directory(const char* path);
+/* Our extension: a library named by the module of a program's imports (import_module("lib/libui.so")). */
+void os_dylink_import_paths_add(void);
 ```
 
 ### On the interpreter alone (`dylink.h`)
@@ -75,6 +87,7 @@ typedef struct DylinkOptions
     uint32_t stack_size;    /* the stack in linear memory; 0 for 64 KiB */
     WmMemory* memory;       /* NULL; or a memory kept from an earlier process of the same modules (swap) */
     WmStore* store;         /* where the process is made; NULL: one of its own */
+    const char* path;       /* where the program is: $ORIGIN for its runtime paths; NULL: none */
 } DylinkOptions;
 
 int         dylink_is(const WmModule* module);   /* whether the module has a dylink.0 section */
@@ -82,6 +95,7 @@ WmResult    dylink_build(Dylink** out, WmModule* program, const DylinkOptions* o
 WmResult    dylink_start(Dylink* process, WmRuntime* runtime);   /* start functions, relocations, constructors */
 WmInstance* dylink_instance(const Dylink* process);              /* the program's, to call its exports */
 void        dylink_free(Dylink* process);                        /* then free the store */
+void        dylink_import_paths_add(void);   /* our extension: a library named by its imports' module (decision 4) */
 ```
 
 A program and the library it needs, on the kernel, built and run in CI:
