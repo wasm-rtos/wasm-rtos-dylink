@@ -158,7 +158,7 @@ static WmResult find(void* context, WmStore* store, const char* name, WmModule**
 }
 
 static WmResult build(void* context, WmStore* store, WmModule* program, const char* path, WmMemory* memory,
-                      WmResolver host, void* host_context, void** out_process, WmInstance** out_instance)
+                      OsLoaderHost host, void* host_context, void** out_process, WmInstance** out_instance)
 {
     DylinkOptions options;
     Dylink* process = NULL;

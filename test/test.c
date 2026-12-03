@@ -939,6 +939,68 @@ static void providers(void)
     os_shutdown();
 }
 
+/* What a C library linked as a shared library asks of the loader (runtime.c), and the WASI SDK's own libc.so. */
+static Binary g_runtime, g_runtime_app, g_libc_app;
+static char g_output[256];
+static uint32_t g_output_size;
+
+static void output_write(void* context, uint32_t task_id, uint32_t fd, const void* data, uint32_t size)
+{
+    (void)context, (void)task_id, (void)fd;
+    if (size > sizeof(g_output) - 1U - g_output_size)
+        size = (uint32_t)sizeof(g_output) - 1U - g_output_size;
+    memcpy(g_output + g_output_size, data, size);
+    g_output_size += size;
+}
+
+/* The task's exit code once it ends, or 0xFFFFFFFF when it does not. */
+static uint32_t exit_code(OsTaskHandle task)
+{
+    OsStatus status = OS_STATUS_OK;
+    for (uint32_t i = 0; status == OS_STATUS_OK && i < 100000U && task && os_task_get_state(task) != OS_TASK_DEAD; ++i)
+        status = os_schedule();
+    return task && os_task_get_state(task) == OS_TASK_DEAD ? os_task_get_exit_code(task) : 0xFFFFFFFFU;
+}
+
+static void libraries_of_c(void)
+{
+    static const OsOutputPort port = {NULL, output_write};
+    const char* sysroot = getenv("WASI_SYSROOT");
+    char path[512];
+    Binary libc = {NULL, 0};
+    OsTaskHandle task = NULL;
+    check(os_init() == OS_STATUS_OK && os_dylink_add() == OS_STATUS_OK &&
+              os_dylink_add_library("runtime.so", g_runtime.bytes, g_runtime.size) == OS_STATUS_OK,
+          "C libraries: the kernel, the loader, runtime.so by bytes");
+    check(os_task_create(&task, g_runtime_app.bytes, g_runtime_app.size, "app_main", "no-wasi", 64U * 1024U,
+                         OS_TASK_PRIORITY_NORMAL) != OS_STATUS_OK,
+          "C libraries: without WASI added, a library's WASI import is missing");
+    check(os_import_add(&os_wasi) == OS_STATUS_OK && run_to_end(task_of(&g_runtime_app, "app_main", "runtime")) == 64U,
+          "C libraries: a library's WASI call the kernel lacks answers ENOSYS of its import's type, its second data "
+          "segment is where an extended constant expression puts it, the heap's start comes through GOT.mem");
+    snprintf(path, sizeof(path), "%s/lib/wasm32-wasip1/libc.so", sysroot ? sysroot : "/opt/homebrew/share/wasi-sysroot");
+    if (!g_libc_app.bytes || !load(path, &libc))
+    {
+        /* Where WASI_SYSROOT says there is one (as in CI), its absence is a failure, not a skip. */
+        if (sysroot)
+            check(0, "C libraries: libc.so where WASI_SYSROOT says");
+        printf("SKIP the WASI SDK's libc.so: no test/program_libc.wasm, or no %s (WASI_SYSROOT)\n", path);
+    }
+    else
+    {
+        g_output_size = 0;
+        check(os_output_port_set(&port) == OS_STATUS_OK &&
+                  os_dylink_add_library("libc.so", libc.bytes, libc.size) == OS_STATUS_OK &&
+                  os_task_create(&task, g_libc_app.bytes, g_libc_app.size, "_start", "libc", 64U * 1024U,
+                                 OS_TASK_PRIORITY_NORMAL) == OS_STATUS_OK &&
+                  exit_code(task) == 7U && g_output_size == 19U && !memcmp(g_output, "hello from libc.so\n", 19U),
+              "C libraries: a program built with -fPIC -Wl,-pie and the WASI SDK's libc.so runs: printf, malloc, "
+              "fopen answering ENOSYS, its exit code");
+    }
+    os_shutdown();
+    free(libc.bytes);
+}
+
 int main(void)
 {
     wm_fast_add();
@@ -948,7 +1010,8 @@ int main(void)
         !load("test/program_import.wasm", &g_import) || !load("test/program_rpath.wasm", &g_rpath) ||
         !load("test/program_rpath_absolute.wasm", &g_rpath_absolute) || !load("test/program_import_path.wasm", &g_import_path) ||
         !load("test/program_chain.wasm", &g_chain) || !load("test/mid.so", &g_mid) || !load("test/dep.so", &g_dep) ||
-        !load("test/console.so", &g_console) || !load("test/program_provider.wasm", &g_provider_app))
+        !load("test/console.so", &g_console) || !load("test/program_provider.wasm", &g_provider_app) ||
+        !load("test/runtime.so", &g_runtime) || !load("test/program_runtime.wasm", &g_runtime_app))
     {
         printf("FAIL the test's program and library (test/build.sh)\n");
         return 1;
@@ -961,6 +1024,9 @@ int main(void)
     bytes_first(&app);
     code_images(&app);
     providers();
+    /* program_libc.wasm is built only where the WASI SDK is. */
+    (void)load("test/program_libc.wasm", &g_libc_app);
+    libraries_of_c();
     check(g_second_by_bytes > 0U && g_second_mapped == g_second_by_bytes && g_second_read == g_second_by_bytes,
           "a second task costs the same with its library by bytes or from a file: neither parses it again");
     free(app.bytes);
@@ -974,6 +1040,9 @@ int main(void)
     free(g_dep.bytes);
     free(g_console.bytes);
     free(g_provider_app.bytes);
+    free(g_runtime.bytes);
+    free(g_runtime_app.bytes);
+    free(g_libc_app.bytes);
     printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures != 0;
 }

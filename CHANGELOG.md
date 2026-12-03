@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **A program with the C library, as compilers build it** (decision 6): a
+  program built with `-fPIC -Wl,-pie` and the WASI SDK's `libc.so` links
+  and runs. `DylinkOptions.host` is a `DylinkHost`, which gets the module
+  importing (with wasm-rtos decision 16, a library's WASI calls the kernel
+  lacks answer `ENOSYS`); `__stack_low`, `__stack_high`, `__heap_base` and
+  `__heap_end` are given through `GOT.mem` too. Needs wasm-rtos-vm's
+  extended constant expressions (its decision 32).
 - **A library gives what programs import from a module** (decision 5,
   wasm-rtos decision 20): `os_dylink_set_providers` (`dylink_set_providers`
   on the interpreter alone) with a table in flash,

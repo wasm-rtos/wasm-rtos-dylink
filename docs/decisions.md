@@ -585,3 +585,88 @@ os_dylink_set_providers(providers, 2);   /* dylink_set_providers on the interpre
   images are skipped).
 - Broken on purpose: providers not read (two fail); the host not asked
   first (the native function, here and in decision 4's checks).
+
+## 6. A program with the C library, as compilers build it
+
+**Decided and built (2026-12-03).** Found when a program built as any C
+program is, with the WASI SDK, as a position-independent executable, did
+not load. The user, on the order of work: «делай как считаешь
+правильней».
+
+### Problem
+
+Every test so far was built with `-nostdlib`. A real one:
+
+```sh
+clang --target=wasm32-wasip1 -fPIC -Wl,-pie app.c -o app.wasm
+```
+
+needs `libc.so`, the WASI SDK's C library as a shared library (its
+`libc.a` is not position-independent, so a position-independent program
+cannot take it). Three things stopped `libc.so`:
+
+1. Its second data segment is placed by an extended constant expression
+   (`__memory_base` plus an offset), which the interpreter refused:
+   wasm-rtos-vm decision 32.
+2. It imports every WASI call; the ones the kernel does not answer
+   should link to `ENOSYS`, made with the import's type, but the kernel's
+   resolver for loaders did not know which module imports: wasm-rtos
+   decision 16, "The importing module".
+3. It takes the bounds of the stack and the heap by their addresses
+   (`extern char __heap_base[]`), through `GOT.mem.__stack_low`,
+   `__stack_high`, `__heap_base`, `__heap_end`, which no module defines:
+   the linker defines them for a program, and here this process places
+   them.
+
+### Decision
+
+- **`DylinkOptions.host` is a `DylinkHost`**: it gets the module importing
+  (the kernel's `OsLoaderHost` has the same form), so a host can make a
+  function of that import's type. Functions only, as before.
+- **The linker's addresses through `GOT.mem`**: `__stack_low`,
+  `__stack_high`, `__heap_base` and `__heap_end` are where this process
+  put the stack and the heap, as the `env` globals of those names already
+  were.
+- With wasm-rtos-vm decision 32 and wasm-rtos decision 16, the program and
+  `libc.so` link and run: `printf`, `malloc`, a file call answering
+  `ENOSYS`, the exit code.
+
+### Why
+
+- The convention is for programs as compilers build them; `-nostdlib`
+  tests hid three gaps that every C program meets.
+- A host making functions for imports needs their types, and only the
+  importing module has them.
+
+### Instead
+
+- **Our own position-independent `libc.a`**, built from wasi-libc's
+  sources with `-fPIC`: a program would carry only the parts it uses. It
+  stays open: every developer would need a sysroot of ours.
+
+### What it costs on a board
+
+`libc.so` is the whole C library: 672 KB as the SDK ships it, 204 KB of
+it data, written into every program's memory when it is linked (a
+"hello" program: 320 KB of linear memory). That fits a computer, not
+an ESP32's 268 KB of heap or a Black Pill's 105 KB. On a board, a
+position-independent program needs a C library built for it (above) or
+none.
+
+### Checks
+
+- `test/runtime.c`: `runtime.so`, built with `-mextended-const`, with
+  read-only and writable data (its second segment placed by an extended
+  constant expression), taking `__heap_base` through `GOT.mem`, and calling
+  `wasi_snapshot_preview1.fd_advise`, which the kernel does not answer:
+  without WASI added it does not link; with it, `ENOSYS` and both
+  segments' data (64).
+- `test/libc.c`: `program_libc.wasm`, built by `test/build.sh` where the
+  WASI SDK is, with the SDK's own `libc.so` read from `WASI_SYSROOT`:
+  prints "hello from libc.so" through `printf` and `malloc`, `fopen`
+  answers no file, exit code 7. CI installs the WASI SDK; without it the
+  check says SKIP.
+- Broken on purpose, each fails both checks: the interpreter without
+  extended constant expressions, the kernel giving no module, no linker
+  addresses through `GOT.mem`.
+- 94 checks in each build (89 with UBSan).

@@ -34,5 +34,20 @@ jobs:
             echo "ok   $cc"
           done
 
+      # The WASI SDK's libc.so, for the program built with it (decision 6), checked against its digest.
+      - name: The WASI SDK
+        env:
+          WASI_SDK_VERSION: "34"
+          WASI_SDK_SHA256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+        run: |
+          archive="wasi-sdk-${WASI_SDK_VERSION}.0-x86_64-linux.tar.gz"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION}/$archive"
+          echo "$WASI_SDK_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/wasi-sdk"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/wasi-sdk" --strip-components=1
+          test -f "$RUNNER_TEMP/wasi-sdk/share/wasi-sysroot/lib/wasm32-wasip1/libc.so"
+          echo "WASI_SYSROOT=$RUNNER_TEMP/wasi-sdk/share/wasi-sysroot" >> "$GITHUB_ENV"
+
       - name: Test
         run: KERNEL="$RUNNER_TEMP/wasm-rtos" tools/check.sh

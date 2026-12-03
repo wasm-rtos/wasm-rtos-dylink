@@ -492,8 +492,8 @@ static WmResult resolve(void* context, const char* module, uint32_t module_lengt
             WmResult result = NULL;
             out->as.func = NULL;
             if (s->options && s->options->host)
-                result = s->options->host(s->options->host_context, module, module_length, name, name_length, kind,
-                                          out);
+                result = s->options->host(s->options->host_context, s->current->module, module, module_length, name,
+                                          name_length, &out->as.func);
             if (!result && out->as.func &&
                 find_import(s->current->module, WM_EXTERN_FUNC, module, module_length, name, name_length, &t))
                 s->current->bound[t.index] = HOST;
@@ -560,14 +560,13 @@ static WmResult add_imported(State* s, Metadata* m, const WmModule* module)
         uint32_t k = 0, length;
         const char* library;
         char** needed;
-        WmExtern host;
+        WmFunc* host = NULL;
         if (t.kind != WM_EXTERN_FUNC || !(library = library_of(&t, &length)))
             continue;
-        host.as.func = NULL;
         if (s->options && s->options->host &&
-            !s->options->host(s->options->host_context, t.module, t.module_length, t.name, t.name_length,
-                              WM_EXTERN_FUNC, &host) &&
-            host.as.func)
+            !s->options->host(s->options->host_context, module, t.module, t.module_length, t.name, t.name_length,
+                              &host) &&
+            host)
             continue;
         while (k < m->needed_count && !is(library, length, m->needed[k]))
             ++k;
@@ -871,6 +870,25 @@ static WmResult fill_table(State* s, uint32_t cursor)
     return NULL;
 }
 
+/*
+ * An address the linker defines for a program, the bounds of its stack and heap, asked for through GOT.mem
+ * (a C library's: extern char __heap_base[]): where this process put them.
+ */
+static int linker_address(const State* s, const char* name, uint32_t length, uint64_t* out)
+{
+    if (is(name, length, "__stack_low"))
+        *out = s->stack_low_value;
+    else if (is(name, length, "__stack_high"))
+        *out = s->stack_high_value;
+    else if (is(name, length, "__heap_base"))
+        *out = s->heap_base;
+    else if (is(name, length, "__heap_end"))
+        *out = s->heap_end;
+    else
+        return 0;
+    return 1;
+}
+
 static WmResult fill_got(State* s)
 {
     for (uint32_t i = 0; i < s->got_count; ++i)
@@ -896,7 +914,7 @@ static WmResult fill_got(State* s)
                 return E_UNSUPPORTED;
             value = relative + owner->memory_base;
         }
-        else
+        else if (g->func || !linker_address(s, g->name, g->name_length, &value))
         {
             const Metadata* d = &g->object->meta;
             uint32_t flags = info_flags(d->imports, d->import_count, g->func ? "GOT.func" : "GOT.mem",
