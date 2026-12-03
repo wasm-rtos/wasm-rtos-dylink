@@ -34,6 +34,13 @@ typedef struct Dylink Dylink;
  */
 typedef WmResult (*DylinkFind)(void* context, WmStore* store, const char* name, WmModule** out);
 
+/* A library that gives the functions programs import from a module (decision 5): a name or path, as in "needed". */
+typedef struct DylinkProvider
+{
+    const char* module;
+    const char* library;
+} DylinkProvider;
+
 typedef struct DylinkOptions
 {
     void* context;
@@ -77,6 +84,14 @@ typedef struct DylinkOptions
  * found as one in "needed". Programs that use it link only here.
  */
 void dylink_import_paths_add(void);
+/*
+ * Modules whose functions libraries give (decision 5): a function imported
+ * from one, that the host does not give, is its library's, found as one in
+ * "needed" is. The table stays the caller's; a new one is for processes
+ * built after, NULL for none. A build that never calls it has none of the
+ * code.
+ */
+void dylink_set_providers(const DylinkProvider* providers, uint32_t count);
 
 /* Whether the module has a dylink.0 section. */
 int dylink_is(const WmModule* module);

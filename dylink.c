@@ -527,29 +527,49 @@ static int find_dependency(State* s, const char* name)
     return -1;
 }
 
+/* Set by dylink_import_paths_add: an import's module ending in ".so" names that library (decision 4). */
+static uint8_t g_import_paths;
+/* The host's (dylink_set_providers): decision 5. */
+static const DylinkProvider* g_providers;
+static uint32_t g_provider_count;
+
 /*
- * The extension (decision 4), there once a host adds it: a function imported from a module whose name ends
- * in ".so", and that the host did not give, is that library's; the name may be a path, as in "needed".
+ * The library that gives a function import, as needed names one: a provider's of its module (decision 5),
+ * or, with the extension (decision 4), the module itself when its name ends in ".so". NULL for none.
+ */
+static const char* library_of(const WmExternType* t, uint32_t* length)
+{
+    *length = t->module_length;
+    for (uint32_t i = 0; i < g_provider_count; ++i)
+        if (is(t->module, t->module_length, g_providers[i].module))
+            return *length = (uint32_t)strlen(g_providers[i].library), g_providers[i].library;
+    return g_import_paths && t->module_length >= 4u && !memcmp(t->module + t->module_length - 3u, ".so", 3u)
+               ? t->module
+               : NULL;
+}
+
+/*
+ * The libraries a module's function imports name (decisions 4, 5), needed once each; an import the host
+ * gives (a native function of that module's name) needs none.
  */
 static WmResult add_imported(State* s, Metadata* m, const WmModule* module)
 {
     WmExternType t;
     for (uint32_t i = 0; i < wm_module_imports(module, i, &t); ++i)
     {
-        uint32_t k = 0;
+        uint32_t k = 0, length;
+        const char* library;
         char** needed;
         WmExtern host;
-        if (t.kind != WM_EXTERN_FUNC || t.module_length < 4u || memcmp(t.module + t.module_length - 3u, ".so", 3u))
+        if (t.kind != WM_EXTERN_FUNC || !(library = library_of(&t, &length)))
             continue;
-        /* The host's, a native function of that module's name: no library. */
         host.as.func = NULL;
         if (s->options && s->options->host &&
             !s->options->host(s->options->host_context, t.module, t.module_length, t.name, t.name_length,
                               WM_EXTERN_FUNC, &host) &&
             host.as.func)
             continue;
-        while (k < m->needed_count &&
-               !(strlen(m->needed[k]) == t.module_length && !memcmp(m->needed[k], t.module, t.module_length)))
+        while (k < m->needed_count && !is(library, length, m->needed[k]))
             ++k;
         if (k < m->needed_count)
             continue;
@@ -557,7 +577,7 @@ static WmResult add_imported(State* s, Metadata* m, const WmModule* module)
             return E_MEMORY;
         m->needed = needed;
         needed[m->needed_count + 1u] = NULL;
-        if (!(needed[m->needed_count] = copy_name(t.module, t.module_length)))
+        if (!(needed[m->needed_count] = copy_name(library, length)))
             return E_MEMORY;
         ++m->needed_count;
     }
@@ -568,10 +588,21 @@ static WmResult add_imported(State* s, Metadata* m, const WmModule* module)
  * Not static, as the engine's wm_fast and wm_paging are not: a compiler that saw every store to it here
  * would call add_imported straight, and link it into every build.
  */
-extern WmResult (*dylink_import_paths)(State* s, Metadata* m, const WmModule* module);
-WmResult (*dylink_import_paths)(State* s, Metadata* m, const WmModule* module);
+extern WmResult (*dylink_imported)(State* s, Metadata* m, const WmModule* module);
+WmResult (*dylink_imported)(State* s, Metadata* m, const WmModule* module);
 
-void dylink_import_paths_add(void) { dylink_import_paths = add_imported; }
+void dylink_import_paths_add(void)
+{
+    g_import_paths = 1;
+    dylink_imported = add_imported;
+}
+
+void dylink_set_providers(const DylinkProvider* providers, uint32_t count)
+{
+    g_providers = providers;
+    g_provider_count = providers ? count : 0u;
+    dylink_imported = add_imported;
+}
 
 static WmResult add_object(State* s, const char* name, WmModule* module, int is_main, uint32_t* index)
 {
@@ -607,7 +638,7 @@ static WmResult add_object(State* s, const char* name, WmModule* module, int is_
         return E_MEMORY;
     {
         WmResult result = parse_section(&o->meta, &section);
-        return result || !dylink_import_paths ? result : dylink_import_paths(s, &o->meta, module);
+        return result || !dylink_imported ? result : dylink_imported(s, &o->meta, module);
     }
 }
 

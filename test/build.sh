@@ -35,4 +35,11 @@ for part in 0 1 2; do "$CC" --target=wasm32 -nostdlib -fPIC -O0 -DCHAIN=$part -c
 "$LD" -m wasm32 ${pic[@]+"${pic[@]}"} --shared --no-entry --export=mid_value -rpath '$ORIGIN' -o mid.so chain1.o dep.so
 "$LD" -m wasm32 ${pic[@]+"${pic[@]}"} --pie --no-entry --export=app_main --export=_start -rpath '$ORIGIN/lib' \
     -o program_chain.wasm chain2.o mid.so
-rm -f library.o program.o program_paths.o chain0.o chain1.o chain2.o
+# A provider of the module "console" (decision 5), and a program importing from it, linked with nothing.
+"$CC" --target=wasm32 -nostdlib -fPIC -O0 -DPROVIDER -c provider.c -o provider.o
+"$LD" -m wasm32 ${pic[@]+"${pic[@]}"} --shared --no-entry --unresolved-symbols=import-dynamic --export=console_write \
+    -o console.so provider.o
+"$CC" --target=wasm32 -nostdlib -fPIC -O0 -c provider.c -o program_provider.o
+"$LD" -m wasm32 ${pic[@]+"${pic[@]}"} --pie --no-entry --unresolved-symbols=import-dynamic --export=app_main \
+    --export=_start -o program_provider.wasm program_provider.o
+rm -f provider.o program_provider.o library.o program.o program_paths.o chain0.o chain1.o chain2.o

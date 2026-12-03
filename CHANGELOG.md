@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A library gives what programs import from a module** (decision 5,
+  wasm-rtos decision 20): `os_dylink_set_providers` (`dylink_set_providers`
+  on the interpreter alone) with a table in flash,
+  `{"wasi_snapshot_preview1", "wasi.so"}`: a function imported from that
+  module, that the host does not give, is the library's, an instance in
+  each program's memory. Nothing linked without the call.
 - A program's memory that cannot grow to what dylink.0 asks says "out of
   memory"; "memory too large" is for a size past the memory's limits.
 - **dylink.0 out of the interpreter and the kernel** (wasm-rtos decision

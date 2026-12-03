@@ -878,6 +878,67 @@ static void code_images(const Binary* app)
     os_shutdown();
 }
 
+/* Decision 5: a library gives what programs import from a module. */
+static Binary g_console, g_provider_app;
+static uint32_t g_out_sum, g_out_calls;
+
+/* What the provider hands down: the sum of the text it read in the program's memory. */
+static OS_HOST_FUNCTION(test_out)
+{
+    OS_HOST_ARG(uint32_t, sum);
+    (void)runtime;
+    (void)os_host_user;
+    (void)os_host_memory;
+    g_out_sum += sum;
+    ++g_out_calls;
+    return NULL;
+}
+
+static const OsImport g_test[] = {{"out", "v(i)", test_out}};
+static OsImports g_test_imports = OS_IMPORTS("test", g_test);
+
+/* ... and a native console_write: the host's, taken before the provider's library. */
+static OS_HOST_FUNCTION(native_write)
+{
+    OS_HOST_RETURNS(uint32_t);
+    (void)runtime;
+    (void)os_host_user;
+    (void)os_host_memory;
+    OS_HOST_RETURN(40U);
+}
+
+static const OsImport g_console_native[] = {{"console_write", "i(ii)", native_write}};
+static OsImports g_console_imports = OS_IMPORTS("console", g_console_native);
+
+static void providers(void)
+{
+    static const DylinkProvider console[] = {{"console", "console.so"}};
+    static const DylinkProvider absent[] = {{"console", "absent.so"}};
+    OsTaskHandle a, b, task = NULL;
+    check(os_init() == OS_STATUS_OK && os_dylink_add() == OS_STATUS_OK && os_import_add(&g_test_imports) == OS_STATUS_OK &&
+              os_dylink_add_library("console.so", g_console.bytes, g_console.size) == OS_STATUS_OK,
+          "providers: the kernel, the loader, the host's test table and console.so by bytes");
+    check(os_task_create(&task, g_provider_app.bytes, g_provider_app.size, "app_main", "none", 64U * 1024U,
+                         OS_TASK_PRIORITY_NORMAL) != OS_STATUS_OK,
+          "providers: an import from a module no one gives does not link");
+    os_dylink_set_providers(console, 1U);
+    a = task_of(&g_provider_app, "app_main", "provided-a");
+    b = task_of(&g_provider_app, "app_main", "provided-b");
+    check(run_to_end(a) == 2U && run_to_end(b) == 2U,
+          "providers: two programs link the module's library, each its own instance (its own count)");
+    check(g_out_calls == 4U && g_out_sum == 2U * ('h' + 'i' + 'a' + 'b' + 'c'),
+          "providers: the library reads each program's text in its memory, its own imports the host's");
+    os_dylink_set_providers(absent, 1U);
+    check(os_task_create(&task, g_provider_app.bytes, g_provider_app.size, "app_main", "absent", 64U * 1024U,
+                         OS_TASK_PRIORITY_NORMAL) != OS_STATUS_OK,
+          "providers: a provider whose library is not there does not link");
+    /* Its library still not there: with the host's function it is not even looked for. */
+    check(os_import_add(&g_console_imports) == OS_STATUS_OK && run_to_end(task_of(&g_provider_app, "app_main", "native")) == 40U,
+          "providers: the host's native function of the module is taken before the library");
+    os_dylink_set_providers(NULL, 0U);
+    os_shutdown();
+}
+
 int main(void)
 {
     wm_fast_add();
@@ -886,7 +947,8 @@ int main(void)
     if (!load("test/program.wasm", &app) || !load("test/library.so", &g_library) ||
         !load("test/program_import.wasm", &g_import) || !load("test/program_rpath.wasm", &g_rpath) ||
         !load("test/program_rpath_absolute.wasm", &g_rpath_absolute) || !load("test/program_import_path.wasm", &g_import_path) ||
-        !load("test/program_chain.wasm", &g_chain) || !load("test/mid.so", &g_mid) || !load("test/dep.so", &g_dep))
+        !load("test/program_chain.wasm", &g_chain) || !load("test/mid.so", &g_mid) || !load("test/dep.so", &g_dep) ||
+        !load("test/console.so", &g_console) || !load("test/program_provider.wasm", &g_provider_app))
     {
         printf("FAIL the test's program and library (test/build.sh)\n");
         return 1;
@@ -898,6 +960,7 @@ int main(void)
     kernel(&app);
     bytes_first(&app);
     code_images(&app);
+    providers();
     check(g_second_by_bytes > 0U && g_second_mapped == g_second_by_bytes && g_second_read == g_second_by_bytes,
           "a second task costs the same with its library by bytes or from a file: neither parses it again");
     free(app.bytes);
@@ -909,6 +972,8 @@ int main(void)
     free(g_chain.bytes);
     free(g_mid.bytes);
     free(g_dep.bytes);
+    free(g_console.bytes);
+    free(g_provider_app.bytes);
     printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures != 0;
 }

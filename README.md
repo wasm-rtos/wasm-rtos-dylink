@@ -36,6 +36,21 @@ name is taken before the directory's file. A new `.so` on the card needs
 no line of firmware; a build that never sets a directory carries none of
 the files' code, and finds no library in a file (decisions 1, 4).
 
+## Imports from a library
+
+What a program imports from a module, WASI's or a board's, the host may
+give as a `.wasm` instead of the firmware's code (decision 5):
+
+```c
+static const DylinkProvider providers[] = {{"wasi_snapshot_preview1", "wasi.so"}};
+os_dylink_set_providers(providers, 1);
+```
+
+A function imported from that module, that no native table gives, is the
+library's: found as any library is, an instance in each program's memory,
+reading its addresses as they are. The program is the same file either
+way. Nothing is linked without the call.
+
 ## What it is made of
 
 | File | What it is |
@@ -67,6 +82,8 @@ OsStatus os_dylink_add_library(const char* name, const uint8_t* bytes, uint32_t 
 OsStatus os_dylink_set_directory(const char* path);
 /* Our extension: a library named by the module of a program's imports (import_module("lib/libui.so")). */
 void os_dylink_import_paths_add(void);
+/* The library that gives what programs import from a module, when no native table does; a table in flash. */
+void os_dylink_set_providers(const DylinkProvider* providers, uint32_t count);
 ```
 
 ### On the interpreter alone (`dylink.h`)
@@ -96,6 +113,8 @@ WmResult    dylink_start(Dylink* process, WmRuntime* runtime);   /* start functi
 WmInstance* dylink_instance(const Dylink* process);              /* the program's, to call its exports */
 void        dylink_free(Dylink* process);                        /* then free the store */
 void        dylink_import_paths_add(void);   /* our extension: a library named by its imports' module (decision 4) */
+typedef struct DylinkProvider { const char* module; const char* library; } DylinkProvider;
+void        dylink_set_providers(const DylinkProvider* providers, uint32_t count);   /* decision 5 */
 ```
 
 A program and the library it needs, on the kernel, built and run in CI:
