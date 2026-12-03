@@ -34,6 +34,10 @@ typedef struct Dylink Dylink;
  */
 typedef WmResult (*DylinkFind)(void* context, WmStore* store, const char* name, WmModule** out);
 
+/* The host's function module imports (its type: wm_module_import_type of module), or *out NULL. */
+typedef WmResult (*DylinkHost)(void* context, const WmModule* module, const char* import_module,
+                               uint32_t module_length, const char* name, uint32_t name_length, WmFunc** out);
+
 /* A library that gives the functions programs import from a module (decision 5): a name or path, as in "needed". */
 typedef struct DylinkProvider
 {
@@ -46,11 +50,11 @@ typedef struct DylinkOptions
     void* context;
     DylinkFind find;
     /*
-     * Asked first for every function import of every module: a host
-     * function, or out->as.func left NULL for the modules to define it.
-     * Other kinds of imports are the convention's.
+     * Asked first for every function import of every module (module, the
+     * one importing it): a host function, or *out left NULL for the
+     * modules to define it. Other kinds of imports are the convention's.
      */
-    WmResolver host;
+    DylinkHost host;
     void* host_context;
     /* The stack in linear memory, after every module's data; 0 for 64 KiB. */
     uint32_t stack_size;

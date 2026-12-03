@@ -42,4 +42,18 @@ for part in 0 1 2; do "$CC" --target=wasm32 -nostdlib -fPIC -O0 -DCHAIN=$part -c
 "$CC" --target=wasm32 -nostdlib -fPIC -O0 -c provider.c -o program_provider.o
 "$LD" -m wasm32 ${pic[@]+"${pic[@]}"} --pie --no-entry --unresolved-symbols=import-dynamic --export=app_main \
     --export=_start -o program_provider.wasm program_provider.o
-rm -f provider.o program_provider.o library.o program.o program_paths.o chain0.o chain1.o chain2.o
+# What a C library built as a shared library asks of the loader (runtime.c): its second data segment placed by
+# an extended constant expression, the heap's start through GOT.mem, a WASI call the kernel does not have.
+"$CC" --target=wasm32 -nostdlib -fPIC -mextended-const -O0 -DRUNTIME -c runtime.c -o runtime.o
+"$LD" -m wasm32 ${pic[@]+"${pic[@]}"} --shared --no-entry --unresolved-symbols=import-dynamic --export=runtime_heap \
+    --export=runtime_advise --export=runtime_value --export=runtime_data -o runtime.so runtime.o
+"$CC" --target=wasm32 -nostdlib -fPIC -O0 -c runtime.c -o program_runtime.o
+"$LD" -m wasm32 ${pic[@]+"${pic[@]}"} --pie --no-entry --export=app_main --export=_start -o program_runtime.wasm \
+    program_runtime.o runtime.so
+# A program with the WASI C library, as a position-independent executable: it needs the SDK's libc.so, which the
+# test loads from the sysroot (WASI_SYSROOT).
+SYSROOT="${WASI_SYSROOT:-/opt/homebrew/share/wasi-sysroot}"
+if [ -f "$SYSROOT/lib/wasm32-wasip1/libc.so" ]; then
+    "$CC" --target=wasm32-wasip1 --sysroot="$SYSROOT" -fPIC -O2 -Wl,-pie libc.c -o program_libc.wasm
+fi
+rm -f runtime.o program_runtime.o provider.o program_provider.o library.o program.o program_paths.o chain0.o chain1.o chain2.o

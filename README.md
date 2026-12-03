@@ -51,6 +51,15 @@ library's: found as any library is, an instance in each program's memory,
 reading its addresses as they are. The program is the same file either
 way. Nothing is linked without the call.
 
+## Programs with the C library
+
+A program built as any C program is, as a position-independent executable
+(`clang --target=wasm32-wasip1 -fPIC -Wl,-pie app.c`), links with the WASI
+SDK's `libc.so` added as a library (decision 6). That `libc.so` is the
+whole C library, 204 KB of its data in every program's memory: fine on a
+computer, too much for a board, where such a program needs a C library
+built for it, or none.
+
 ## What it is made of
 
 | File | What it is |
@@ -95,11 +104,14 @@ one process, nothing run until `dylink_start`.
 typedef struct Dylink Dylink;
 /* A library by its needed name: a module the host keeps, or one it loads in store. */
 typedef WmResult (*DylinkFind)(void* context, WmStore* store, const char* name, WmModule** out);
+/* The host's function module imports (its type: wm_module_import_type of module), or *out NULL. */
+typedef WmResult (*DylinkHost)(void* context, const WmModule* module, const char* import_module,
+                               uint32_t module_length, const char* name, uint32_t name_length, WmFunc** out);
 typedef struct DylinkOptions
 {
     void* context;          /* find's */
     DylinkFind find;
-    WmResolver host;        /* asked first for every function import: a host function, or NULL for the modules' */
+    DylinkHost host;        /* asked first for every function import, with the module importing: or NULL, the modules' */
     void* host_context;
     uint32_t stack_size;    /* the stack in linear memory; 0 for 64 KiB */
     WmMemory* memory;       /* NULL; or a memory kept from an earlier process of the same modules (swap) */
