@@ -490,3 +490,98 @@ along.
 - Broken on purpose: runtime paths not read (seven fail); the kernel
   giving no path (seven); a library's location not kept (the chain); the
   host not asked first by the extension (the native function).
+
+## 5. A library gives what programs import from a module
+
+**Decided and built (2026-12-03).** wasm-rtos decision 20 left it as the
+next step after native tables: «уйти от define в пользу такого кода который
+может как включаться в код так и подключаться через wasm». The user, on
+going ahead: «короче делай вид 4».
+
+### Problem
+
+What a program imports from a module other than `env` (WASI's
+`wasi_snapshot_preview1`, a board's `board`) the host gives, as native
+functions: tables it adds (`os_import_add`). Each is code in the
+firmware's flash. A host that would rather bring them as a `.wasm` (from
+flash or from a card, as any library) had no way to: a program built
+against WASI or a board's module imports from that module, not from a
+library it needs.
+
+### Decision
+
+**The host names, for a module, the library that gives its functions:**
+
+```c
+static const DylinkProvider providers[] = {
+    {"wasi_snapshot_preview1", "wasi.so"},
+    {"board", "/sd/lib/board.so"},
+};
+os_dylink_set_providers(providers, 2);   /* dylink_set_providers on the interpreter alone */
+```
+
+- A function imported from a provider's module, that the host does not
+  give, is the library's: the library is needed by the module importing
+  it, found as any needed one is (added by bytes, the library directory, a
+  path, the module's runtime paths), and its export of the function's name
+  is linked to the import, as libraries' functions are.
+- **The host is asked first**, as for every import: a native table with the
+  function gives it, and the library is not needed for it. A host moves a
+  module from firmware to `.wasm`, or back, by what it adds.
+- **Each program has its own instance**, in its memory: the library reads
+  the program's addresses as they are (`fd_write`'s `iovec`s), its state
+  is the program's (file descriptors, a count), it swaps out and is saved
+  with the program, and its module is parsed once for all (decision 2).
+  Its own imports are the host's, as any library's.
+- The table is the host's, in flash: nothing in RAM but its pointer and
+  count. A build that never calls it has none of the code, as the
+  extension of decision 4: one pointer, not `static`, set by either. On a
+  Mac at -Os, a host adding the loader: the same bytes without it; 580
+  bytes with it, 624 with both extensions.
+- **For programs this loader builds (`dylink.0`).** A program linked
+  without `-pie` places its data and table entries itself: nothing says
+  where a library's may go.
+- The convention links libraries' functions by name alone: a provider's
+  export of the name is the same symbol as another library's of that name,
+  as among libraries now.
+
+### Why
+
+- One way for what a program imports: from the firmware or from a `.wasm`,
+  the program is the same file, built once, and does not know which.
+- Nothing new in how libraries link: the provider is one more needed
+  library, through what decisions 1–4 built (found, shared, swapped,
+  saved).
+- Data in flash, a call to add it: no flag, no RAM per module.
+
+### Instead
+
+- **A provider as a task of its own** (a service, reached by messages): for
+  what all programs share (a file system on a card); wasm-rtos decision 20
+  leaves it for later. A service cannot read a program's memory, so it
+  does not fit what passes addresses.
+- **The program linking with the library** (`clang -pie app.o wasi.so`):
+  the program then imports from `env`, and is no longer the one built
+  against WASI.
+- **A provider added by bytes** (`os_import_add_module(module, bytes,
+  size)`, as decision 20 first wrote it): the library already has three
+  places (bytes, directory, path); a name says which.
+- **The table in each process's options** (`DylinkOptions`): every build
+  of the loader would carry the lines that fill it, called or not.
+
+### Checks
+
+- `test/build.sh` builds `console.so`, a library giving `console_write`
+  that reads the program's text and hands its sum to the host
+  (`test.out`), and `program_provider.wasm`, importing
+  `console.console_write` and linked with nothing. The files built before
+  are the same bytes.
+- With no provider the program does not link; with `console` given by
+  `console.so` (added by bytes) two programs link it, each with its own
+  instance (its own count), and the library reads each one's text in its
+  memory; a provider whose library is not there does not link; a native
+  `console_write` the host adds is taken, and the missing library is not
+  looked for. 6 checks, 90 in all in each build (85 with UBSan, where code
+  images are skipped).
+- Broken on purpose: providers not read (two fail); the host not asked
+  first (the native function, here and in decision 4's checks).

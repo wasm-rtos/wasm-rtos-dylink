@@ -6,6 +6,8 @@
 #ifndef OS_DYLINK_H
 #define OS_DYLINK_H
 
+#include "dylink.h"
+#include "dylink.h"
 #include "os.h"
 
 #ifdef __cplusplus
@@ -58,6 +60,40 @@ OsStatus os_dylink_set_directory(const char* path);
  * function. Such a program links only on wasm-rtos.
  */
 void os_dylink_import_paths_add(void);
+/*
+ * Functions programs import from a provider's module come from its library
+ * (decision 5): WASI, a C library, a board's functions as a .wasm instead
+ * of the firmware's code.
+ *
+ *     static const DylinkProvider providers[] = {{"wasi_snapshot_preview1", "wasi.so"}};
+ *     os_dylink_set_providers(providers, 1);
+ *
+ * The library is found as a needed one is (added by bytes, the library
+ * directory, a path); each program has its own instance of it, in its
+ * memory, linked as its other libraries are. The host is asked first: a
+ * table it added (os_import_add) with the function gives it, and no
+ * library is needed. For programs this loader builds (dylink.0). The table
+ * stays the caller's; a new one is for programs linked after, NULL for
+ * none. A build that never calls it has none of the code.
+ */
+void os_dylink_set_providers(const DylinkProvider* providers, uint32_t count);
+/*
+ * Functions programs import from a provider's module come from its library
+ * (decision 5): WASI, a C library, a board's functions as a .wasm instead
+ * of the firmware's code.
+ *
+ *     static const DylinkProvider providers[] = {{"wasi_snapshot_preview1", "wasi.so"}};
+ *     os_dylink_set_providers(providers, 1);
+ *
+ * The library is found as a needed one is (added by bytes, the library
+ * directory, a path); each program has its own instance of it, in its
+ * memory, linked as its other libraries are. The host is asked first: a
+ * table it added (os_import_add) with the function gives it, and no
+ * library is needed. For programs this loader builds (dylink.0). The table
+ * stays the caller's; a new one is for programs linked after, NULL for
+ * none. A build that never calls it has none of the code.
+ */
+void os_dylink_set_providers(const DylinkProvider* providers, uint32_t count);
 
 #ifdef __cplusplus
 }

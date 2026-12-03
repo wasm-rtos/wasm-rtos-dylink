@@ -195,6 +195,8 @@ OsStatus os_dylink_add(void) { return os_loader_add(&g_loader); }
 
 void os_dylink_import_paths_add(void) { dylink_import_paths_add(); }
 
+void os_dylink_set_providers(const DylinkProvider* providers, uint32_t count) { dylink_set_providers(providers, count); }
+
 OsStatus os_dylink_add_library(const char* name, const uint8_t* bytes, uint32_t size)
 {
     if (name == NULL || name[0] == '\0' || bytes == NULL || size == 0U)
