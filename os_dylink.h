@@ -8,7 +8,7 @@
 
 #include "dylink.h"
 #include "dylink.h"
-#include "os.h"
+#include "wasm-rtos/os.h"
 
 #ifdef __cplusplus
 extern "C" {
