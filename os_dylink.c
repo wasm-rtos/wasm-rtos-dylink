@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "fs.h"
+#include "wasm-rtos/fs.h"
 
 /* A library added by bytes, and its module while processes are linked with it (decisions 2, 3). */
 typedef struct Library

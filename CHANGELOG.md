@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The kernel's headers by their new names (`wasm-rtos/os.h`,
+  `wasm-rtos/fs.h`): a build adds the kernel's, the devices' and the
+  interpreter's `include/` and their `source/*.c`.
+
 - **A program with the C library, as compilers build it** (decision 6): a
   program built with `-fPIC -Wl,-pie` and the WASI SDK's `libc.so` links
   and runs. `DylinkOptions.host` is a `DylinkHost`, which gets the module

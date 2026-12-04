@@ -8,7 +8,7 @@
 #include "dylink.h"
 #include "os_dylink.h"
 #include "os_internal.h"
-#include "fs.h"
+#include "wasm-rtos/fs.h"
 
 #include <stdio.h>
 #include <stdlib.h>
