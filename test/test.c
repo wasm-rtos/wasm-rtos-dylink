@@ -6,13 +6,18 @@
  * linked task saved in the middle of its work and read into another.
  */
 #include "dylink.h"
-#include "os_dylink.h"
+#include "os_dylink_internal.h"
 #include "os_internal.h"
+#include "os_kernel.h" /* white-box: what the kernel's parts attach */
 #include "wasm-rtos/fs.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* The kernel as the tests need it: its objects, and the dylink.0 loader. */
+static const WmPart* const g_kernel[] = {&os_all_objects};
+static const WmPart* const g_dylink[] = {&os_all_objects, &os_dylink_loader.part};
 
 typedef struct Binary
 {
@@ -418,7 +423,7 @@ static const OsFsDriver g_fs_driver = {fs_stat, fs_open, fs_read, fs_close, fs_r
 
 static void with_card(void)
 {
-    os_init();
+    os_init(g_kernel, WM_COUNT(g_kernel));
     os_processes_add();
     os_dylink_add();
     os_fs_mount("/sd", &g_fs_driver, NULL);
@@ -427,7 +432,7 @@ static void with_card(void)
 /* Decision 1: libraries from a directory of the file system. */
 static void directory(const Binary* app)
 {
-    static const OsPageStore store = {NULL, SLOTS, 8U, slot_write, slot_read, NULL, NULL, NULL, NULL, NULL};
+    static const OsPageStore store = {&os_page_store, 0U, NULL, SLOTS, 8U, slot_write, slot_read, NULL, NULL, NULL, NULL, NULL};
     OsTaskHandle a, b, swapped, patched = NULL;
     uint32_t before;
     uint8_t* changed = (uint8_t*)malloc(g_library.size + 5U);
@@ -545,7 +550,7 @@ static void kernel(const Binary* app)
     uint32_t size = 0, written = 0;
     OsStatus status = OS_STATUS_OK;
 
-    check(os_init() == OS_STATUS_OK && os_dylink_add() == OS_STATUS_OK, "the kernel, and the loader joins it");
+    check(os_init(g_dylink, WM_COUNT(g_dylink)) == OS_STATUS_OK, "the kernel, and the loader joins it");
     os_processes_add();
     check(os_dylink_add_library("library.so", g_library.bytes, g_library.size) == OS_STATUS_OK &&
               os_dylink_add_library("library.so", g_library.bytes, g_library.size) == OS_STATUS_INVALID_ARGUMENT,
@@ -621,7 +626,7 @@ static void kernel(const Binary* app)
         OsTaskHandle sleeper;
         uint32_t id = 0;
         g_app = app;
-        os_init();
+        os_init(g_kernel, WM_COUNT(g_kernel));
         os_processes_add();
         os_dylink_add();
         sleeper = task_of(app, "app_saved", "sleeper");
@@ -630,7 +635,7 @@ static void kernel(const Binary* app)
         check(sleeper && os_schedule() == OS_STATUS_OK && os_system_save(stream_write, &stream) == OS_STATUS_OK,
               "the whole system saved with a linked task in its work");
         os_shutdown();
-        os_init();
+        os_init(g_kernel, WM_COUNT(g_kernel));
         os_processes_add();
         check(os_dylink_add() == OS_STATUS_OK &&
                   os_system_restore(stream_read, &stream, find_module, NULL, 0U) == OS_STATUS_OK,
@@ -642,12 +647,12 @@ static void kernel(const Binary* app)
 
     /* Swap: a linked task in the middle of the library's work leaves RAM whole, its frames to the store, and comes back. */
     {
-        static const OsPageStore store = {NULL, SLOTS, 8U, slot_write, slot_read, NULL, NULL, NULL, NULL, NULL};
+        static const OsPageStore store = {&os_page_store, 0U, NULL, SLOTS, 8U, slot_write, slot_read, NULL, NULL, NULL, NULL, NULL};
         OsPageStats stats;
         OsTaskHandle fresh, swapped;
         uint32_t whole, result;
         size_t parsed;
-        os_init();
+        os_init(g_kernel, WM_COUNT(g_kernel));
         os_processes_add();
         os_dylink_add();
         check(os_page_store_set(&store) == OS_STATUS_OK, "a page store of 128 frames, 8 of them in RAM");
@@ -700,7 +705,7 @@ static void kernel(const Binary* app)
                       os_system_save(stream_write, &stream) == OS_STATUS_OK,
                   "a swapped-out linked task, and the whole system saved");
             os_shutdown();
-            os_init();
+            os_init(g_kernel, WM_COUNT(g_kernel));
             os_processes_add();
             os_dylink_add();
             os_page_store_set(&store);
@@ -713,11 +718,11 @@ static void kernel(const Binary* app)
     }
 
     /* Without the loader the program is an ordinary one, and its imports are nothing the kernel has. */
-    check(os_init() == OS_STATUS_OK &&
+    check(os_init(g_kernel, WM_COUNT(g_kernel)) == OS_STATUS_OK &&
               os_task_create(&missing, app->bytes, app->size, "app_counter", "plain", 64U * 1024U,
                              OS_TASK_PRIORITY_NORMAL) != OS_STATUS_OK &&
               missing == NULL,
-          "without os_dylink_add the program does not load");
+          "without the loader the program does not load");
     os_processes_add();
     os_shutdown();
 }
@@ -747,8 +752,8 @@ static OS_HOST_FUNCTION(native_increment)
     OS_HOST_RETURN(40U);
 }
 
-static const OsImport g_native[] = {{"library_increment", "i()", native_increment}};
-static OsImports g_native_imports = OS_IMPORTS("lib/library.so", g_native);
+static const WmHostImport g_native[] = {{"library_increment", "i()", native_increment}};
+static const WmHostImports g_native_imports = {&wm_host_imports, "lib/library.so", g_native, WM_COUNT(g_native), NULL};
 
 static void paths(void)
 {
@@ -779,7 +784,7 @@ static void paths(void)
           "paths: a library's own runtime path $ORIGIN is its directory: mid.so finds dep.so beside it");
     check(!spawned("/sd/apps/imp/imp.wasm") && imported->opens == 0U,
           "paths: an import's module that is a path means nothing until the extension is added");
-    os_dylink_import_paths_add();
+    wm_part_attach(&dylink_import_paths);
     check(spawned("/sd/apps/imp/imp.wasm") && imported->opens == 1U && shared->opens == 0U,
           "paths: with the extension, the import's module lib/library.so, from the program's directory");
     beside->name = NULL;
@@ -794,7 +799,7 @@ static void paths(void)
           "paths: a program given as bytes has no $ORIGIN: found by the name");
     {
         /* Back from swap the task is built again with its path: the same file. */
-        static const OsPageStore store = {NULL, SLOTS, 8U, slot_write, slot_read, NULL, NULL, NULL, NULL, NULL};
+        static const OsPageStore store = {&os_page_store, 0U, NULL, SLOTS, 8U, slot_write, slot_read, NULL, NULL, NULL, NULL, NULL};
         beside->name = "apps/game/lib/library.so";
         check(os_page_store_set(&store) == OS_STATUS_OK &&
                   os_task_spawn_path(&task, "/sd/apps/game/game.wasm", NULL, 0, 0, 0) == OS_STATUS_OK &&
@@ -811,7 +816,7 @@ static void paths(void)
     {
         /* A native function of that module's name is the host's: the library is not even opened. */
         uint32_t opens = shared->opens + imported->opens;
-        check(os_import_add(&g_native_imports) == OS_STATUS_OK &&
+        check(wm_part_attach(&g_native_imports.part) == NULL &&
                   os_task_create(&task, g_import_path.bytes, g_import_path.size, "app_main", "native", 64U * 1024U,
                                  OS_TASK_PRIORITY_NORMAL) == OS_STATUS_OK &&
                   run_to_end(task) == 40U && shared->opens + imported->opens == opens,
@@ -852,7 +857,7 @@ static int predecodes(void)
 
 static void code_images(const Binary* app)
 {
-    OsCodeStore store = {NULL, (const uint8_t*)g_code, sizeof(g_code), 0U, NULL, code_write};
+    OsCodeStore store = {&os_code_store, 0U, NULL, (const uint8_t*)g_code, sizeof(g_code), 0U, NULL, code_write};
     OsCodeStoreStats stats = {0};
     OsTaskHandle task;
     if (!predecodes())
@@ -862,7 +867,7 @@ static void code_images(const Binary* app)
     }
     memset(g_code, 0, sizeof(g_code));
     /* library.so stays added by bytes from before: the loader's libraries outlive os_shutdown. */
-    check(os_init() == OS_STATUS_OK && os_dylink_add() == OS_STATUS_OK && os_code_store_add(&store, 1U) == OS_STATUS_OK,
+    check(os_init(g_dylink, WM_COUNT(g_dylink)) == OS_STATUS_OK && os_code_store_add(&store, 1U) == OS_STATUS_OK,
           "code images: the kernel, the loader and a store");
     /* Written while the task is there: its modules go with its end. */
     task = task_of(app, "app_counter", "imaged");
@@ -894,8 +899,8 @@ static OS_HOST_FUNCTION(test_out)
     return NULL;
 }
 
-static const OsImport g_test[] = {{"out", "v(i)", test_out}};
-static OsImports g_test_imports = OS_IMPORTS("test", g_test);
+static const WmHostImport g_test[] = {{"out", "v(i)", test_out}};
+static const WmHostImports g_test_imports = {&wm_host_imports, "test", g_test, WM_COUNT(g_test), NULL};
 
 /* ... and a native console_write: the host's, taken before the provider's library. */
 static OS_HOST_FUNCTION(native_write)
@@ -907,35 +912,38 @@ static OS_HOST_FUNCTION(native_write)
     OS_HOST_RETURN(40U);
 }
 
-static const OsImport g_console_native[] = {{"console_write", "i(ii)", native_write}};
-static OsImports g_console_imports = OS_IMPORTS("console", g_console_native);
+static const WmHostImport g_console_native[] = {{"console_write", "i(ii)", native_write}};
+static const WmHostImports g_console_imports = {&wm_host_imports, "console", g_console_native, WM_COUNT(g_console_native), NULL};
 
 static void providers(void)
 {
-    static const DylinkProvider console[] = {{"console", "console.so"}};
-    static const DylinkProvider absent[] = {{"console", "absent.so"}};
+    static const DylinkProvider console_list[] = {{"console", "console.so"}};
+    static const DylinkProvider absent_list[] = {{"console", "absent.so"}};
+    static const DylinkProviders console = {&dylink_providers, console_list, 1U};
+    static const DylinkProviders absent = {&dylink_providers, absent_list, 1U};
     OsTaskHandle a, b, task = NULL;
-    check(os_init() == OS_STATUS_OK && os_dylink_add() == OS_STATUS_OK && os_import_add(&g_test_imports) == OS_STATUS_OK &&
+    check(os_init(g_dylink, WM_COUNT(g_dylink)) == OS_STATUS_OK && wm_part_attach(&g_test_imports.part) == NULL &&
               os_dylink_add_library("console.so", g_console.bytes, g_console.size) == OS_STATUS_OK,
           "providers: the kernel, the loader, the host's test table and console.so by bytes");
     check(os_task_create(&task, g_provider_app.bytes, g_provider_app.size, "app_main", "none", 64U * 1024U,
                          OS_TASK_PRIORITY_NORMAL) != OS_STATUS_OK,
           "providers: an import from a module no one gives does not link");
-    os_dylink_set_providers(console, 1U);
+    wm_part_attach(&console.part);
     a = task_of(&g_provider_app, "app_main", "provided-a");
     b = task_of(&g_provider_app, "app_main", "provided-b");
     check(run_to_end(a) == 2U && run_to_end(b) == 2U,
           "providers: two programs link the module's library, each its own instance (its own count)");
     check(g_out_calls == 4U && g_out_sum == 2U * ('h' + 'i' + 'a' + 'b' + 'c'),
           "providers: the library reads each program's text in its memory, its own imports the host's");
-    os_dylink_set_providers(absent, 1U);
+    wm_part_detach(&console.part);
+    wm_part_attach(&absent.part);
     check(os_task_create(&task, g_provider_app.bytes, g_provider_app.size, "app_main", "absent", 64U * 1024U,
                          OS_TASK_PRIORITY_NORMAL) != OS_STATUS_OK,
           "providers: a provider whose library is not there does not link");
     /* Its library still not there: with the host's function it is not even looked for. */
-    check(os_import_add(&g_console_imports) == OS_STATUS_OK && run_to_end(task_of(&g_provider_app, "app_main", "native")) == 40U,
+    check(wm_part_attach(&g_console_imports.part) == NULL && run_to_end(task_of(&g_provider_app, "app_main", "native")) == 40U,
           "providers: the host's native function of the module is taken before the library");
-    os_dylink_set_providers(NULL, 0U);
+    wm_part_detach(&absent.part);
     os_shutdown();
 }
 
@@ -964,18 +972,18 @@ static uint32_t exit_code(OsTaskHandle task)
 
 static void libraries_of_c(void)
 {
-    static const OsOutputPort port = {NULL, output_write};
+    static const OsOutputPort port = {&os_output_port, NULL, output_write};
     const char* sysroot = getenv("WASI_SYSROOT");
     char path[512];
     Binary libc = {NULL, 0};
     OsTaskHandle task = NULL;
-    check(os_init() == OS_STATUS_OK && os_dylink_add() == OS_STATUS_OK &&
+    check(os_init(g_dylink, WM_COUNT(g_dylink)) == OS_STATUS_OK &&
               os_dylink_add_library("runtime.so", g_runtime.bytes, g_runtime.size) == OS_STATUS_OK,
           "C libraries: the kernel, the loader, runtime.so by bytes");
     check(os_task_create(&task, g_runtime_app.bytes, g_runtime_app.size, "app_main", "no-wasi", 64U * 1024U,
                          OS_TASK_PRIORITY_NORMAL) != OS_STATUS_OK,
           "C libraries: without WASI added, a library's WASI import is missing");
-    check(os_import_add(&os_wasi) == OS_STATUS_OK && run_to_end(task_of(&g_runtime_app, "app_main", "runtime")) == 64U,
+    check(wm_part_attach(&os_wasi.part) == NULL && run_to_end(task_of(&g_runtime_app, "app_main", "runtime")) == 64U,
           "C libraries: a library's WASI call the kernel lacks answers ENOSYS of its import's type, its second data "
           "segment is where an extended constant expression puts it, the heap's start comes through GOT.mem");
     snprintf(path, sizeof(path), "%s/lib/wasm32-wasip1/libc.so", sysroot ? sysroot : "/opt/homebrew/share/wasi-sysroot");
@@ -1001,11 +1009,15 @@ static void libraries_of_c(void)
     free(libc.bytes);
 }
 
+/* The counting allocator first, before anything is made; the fast loop stays for every test. */
+static const WmAllocatorPart g_counted = {&wm_allocator, counted};
+static const WmPart* const g_engine[] = {&g_counted.part, &wm_fast};
+
 int main(void)
 {
-    wm_fast_add();
     Binary app;
-    wm_set_allocator(counted);
+    if (wm_parts_attach(g_engine, WM_COUNT(g_engine)) != NULL)
+        return 1;
     if (!load("test/program.wasm", &app) || !load("test/library.so", &g_library) ||
         !load("test/program_import.wasm", &g_import) || !load("test/program_rpath.wasm", &g_rpath) ||
         !load("test/program_rpath_absolute.wasm", &g_rpath_absolute) || !load("test/program_import_path.wasm", &g_import_path) ||

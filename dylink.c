@@ -527,9 +527,9 @@ static int find_dependency(State* s, const char* name)
     return -1;
 }
 
-/* Set by dylink_import_paths_add: an import's module ending in ".so" names that library (decision 4). */
+/* Set by the part dylink_import_paths: an import's module ending in ".so" names that library (decision 4). */
 static uint8_t g_import_paths;
-/* The host's (dylink_set_providers): decision 5. */
+/* The host's (the part dylink_providers): decision 5. */
 static const DylinkProvider* g_providers;
 static uint32_t g_provider_count;
 
@@ -584,24 +584,41 @@ static WmResult add_imported(State* s, Metadata* m, const WmModule* module)
 }
 
 /*
- * Not static, as the engine's wm_fast and wm_paging are not: a compiler that saw every store to it here
+ * Not static, as the engine's wm_fast_ops and wm_paging_ops are not: a compiler that saw every store to it here
  * would call add_imported straight, and link it into every build.
  */
 extern WmResult (*dylink_imported)(State* s, Metadata* m, const WmModule* module);
 WmResult (*dylink_imported)(State* s, Metadata* m, const WmModule* module);
 
-void dylink_import_paths_add(void)
+static WmResult import_paths_attach(const WmPart* part)
 {
+    (void)part;
     g_import_paths = 1;
     dylink_imported = add_imported;
+    return NULL;
 }
 
-void dylink_set_providers(const DylinkProvider* providers, uint32_t count)
+static const WmPartKind import_paths_kind = {"dylink import paths", import_paths_attach, NULL};
+const WmPart dylink_import_paths = &import_paths_kind;
+
+static WmResult providers_attach(const WmPart* part)
 {
-    g_providers = providers;
-    g_provider_count = providers ? count : 0u;
+    const DylinkProviders* own = (const DylinkProviders*)part;
+    g_providers = own->providers;
+    g_provider_count = own->providers ? own->count : 0u;
     dylink_imported = add_imported;
+    return NULL;
 }
+
+static WmResult providers_detach(const WmPart* part)
+{
+    (void)part;
+    g_providers = NULL;
+    g_provider_count = 0u;
+    return NULL;
+}
+
+const WmPartKind dylink_providers = {"dylink providers", providers_attach, providers_detach};
 
 static WmResult add_object(State* s, const char* name, WmModule* module, int is_main, uint32_t* index)
 {

@@ -82,20 +82,30 @@ typedef struct DylinkOptions
 } DylinkOptions;
 
 /*
- * An extension of ours (decision 4), there once a host calls it: a function
- * imported from a module whose name ends in ".so", that the host does not
- * give, is that library's (import_module("lib/libui.so") in C); a path is
- * found as one in "needed". Programs that use it link only here.
+ * An extension of ours (decision 4), a part (wm.h) there once a host lists
+ * it: a function imported from a module whose name ends in ".so", that the
+ * host does not give, is that library's (import_module("lib/libui.so") in
+ * C); a path is found as one in "needed". Programs that use it link only
+ * here.
  */
-void dylink_import_paths_add(void);
+extern const WmPart dylink_import_paths;
 /*
- * Modules whose functions libraries give (decision 5): a function imported
- * from one, that the host does not give, is its library's, found as one in
- * "needed" is. The table stays the caller's; a new one is for processes
- * built after, NULL for none. A build that never calls it has none of the
- * code.
+ * Modules whose functions libraries give (decision 5), a part of kind
+ * dylink_providers: a function imported from one, that the host does not
+ * give, is its library's, found as one in "needed" is. For processes built
+ * after it is attached; detached, none. A build that never lists it has
+ * none of the code.
+ *
+ *     static const DylinkProvider wasi[] = {{"wasi_snapshot_preview1", "wasi.so"}};
+ *     static const DylinkProviders providers = {&dylink_providers, wasi, 1};
  */
-void dylink_set_providers(const DylinkProvider* providers, uint32_t count);
+typedef struct DylinkProviders
+{
+    WmPart part;
+    const DylinkProvider* providers;
+    uint32_t count;
+} DylinkProviders;
+extern const WmPartKind dylink_providers;
 
 /* Whether the module has a dylink.0 section. */
 int dylink_is(const WmModule* module);
