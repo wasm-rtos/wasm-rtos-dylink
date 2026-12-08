@@ -1,5 +1,5 @@
 /* The kernel's dylink.0 loader: dylink.c behind OsLoader. */
-#include "os_dylink.h"
+#include "os_dylink_internal.h"
 #include "dylink.h"
 
 #include <stdlib.h>
@@ -189,13 +189,13 @@ static WmResult start(void* process, WmRuntime* runtime) { return dylink_start((
 /* Its records; the instances, memory and table go with the task's store, the modules with their last instance. */
 static void release(void* process) { dylink_free((Dylink*)process); }
 
-static const OsLoader g_loader = {build, start, release, NULL};
+const OsLoader os_dylink_loader = {&os_loader, build, start, release, NULL};
 
-OsStatus os_dylink_add(void) { return os_loader_add(&g_loader); }
-
-void os_dylink_import_paths_add(void) { dylink_import_paths_add(); }
-
-void os_dylink_set_providers(const DylinkProvider* providers, uint32_t count) { dylink_set_providers(providers, count); }
+/* The loader alone, for the loader's own tests (os_dylink_internal.h), attached by itself. */
+OsStatus os_dylink_add(void)
+{
+    return wm_part_attach(&os_dylink_loader.part) == NULL ? OS_STATUS_OK : OS_STATUS_OUT_OF_MEMORY;
+}
 
 OsStatus os_dylink_add_library(const char* name, const uint8_t* bytes, uint32_t size)
 {
@@ -223,3 +223,22 @@ OsStatus os_dylink_set_directory(const char* path)
     g_open_file = open_file;
     return OS_STATUS_OK;
 }
+
+/* ---- As parts (wm.h, WmPart) ------------------------------------------------------------------------------- */
+
+static WmResult dl_library_attach(const WmPart* part)
+{
+    const OsDylinkLibrary* library = (const OsDylinkLibrary*)part;
+    return os_dylink_add_library(library->name, library->bytes, library->size) == OS_STATUS_OK
+               ? NULL
+               : "invalid: a library name given twice, or no room for another";
+}
+
+static WmResult dl_directory_attach(const WmPart* part)
+{
+    return os_dylink_set_directory(((const OsDylinkDirectory*)part)->path) == OS_STATUS_OK ? NULL : "invalid: a directory path";
+}
+
+const WmPartKind os_dylink_library = {"dylink library", dl_library_attach, NULL};
+const WmPartKind os_dylink_directory = {"dylink directory", dl_directory_attach, NULL};
+

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Parts** (the engine's decision 35, the kernel's 23): the loader and
+  what it is given are parts of the host's list, constant structures
+  whose first field is their kind: the loader `os_dylink_loader` (an
+  `OsLoader`), `OsDylinkLibrary`, `OsDylinkDirectory`, and in `dylink.h`,
+  for a host on the interpreter alone too, `dylink_import_paths` and
+  `DylinkProviders`. They replace `os_dylink_add`,
+  `os_dylink_add_library`, `os_dylink_set_directory`,
+  `os_dylink_import_paths_add`, `os_dylink_set_providers`,
+  `dylink_import_paths_add` and `dylink_set_providers`, which are no
+  longer public.
+
 - The kernel's headers by their new names (`wasm-rtos/os.h`,
   `wasm-rtos/fs.h`): a build adds the kernel's, the devices' and the
   interpreter's `include/` and their `source/*.c`.
