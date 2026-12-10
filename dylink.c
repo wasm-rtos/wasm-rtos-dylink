@@ -607,7 +607,7 @@ static int import_paths_attach(const WmPart* part)
     return 0;
 }
 
-static const WmPartKind import_paths_kind = {"dylink import paths", import_paths_attach, NULL};
+static const WmPartKind import_paths_kind = {"dylink import paths", import_paths_attach, NULL, 0};
 const WmPart dylink_import_paths = &import_paths_kind;
 
 static int providers_attach(const WmPart* part)
@@ -627,7 +627,7 @@ static int providers_detach(const WmPart* part)
     return 0;
 }
 
-const WmPartKind dylink_providers = {"dylink providers", providers_attach, providers_detach};
+const WmPartKind dylink_providers = {"dylink providers", providers_attach, providers_detach, 0};
 
 static int add_object(State* s, const char* name, WmModule* module, int is_main, uint32_t* index)
 {

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Parts' kinds have `first`** (wasm-rtos-vm decision 38): every kind sets
+  it, 0; the engine attaches allocators first wherever they are listed.
+
 - **Errors are the engine's codes** (wasm-rtos-vm decision 37): every call
   returns 0 or `-WM_E...`; dylink's reasons are 0x3000 on
   (`dylink_reasons.def`), their texts the part `dylink_error_texts`.

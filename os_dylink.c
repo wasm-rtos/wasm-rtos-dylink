@@ -244,6 +244,6 @@ static int dl_directory_attach(const WmPart* part)
     return os_dylink_set_directory(((const OsDylinkDirectory*)part)->path) == 0 ? 0 : DYLINK_FAIL(DIRECTORY_PATH);
 }
 
-const WmPartKind os_dylink_library = {"dylink library", dl_library_attach, NULL};
-const WmPartKind os_dylink_directory = {"dylink directory", dl_directory_attach, NULL};
+const WmPartKind os_dylink_library = {"dylink library", dl_library_attach, NULL, 0};
+const WmPartKind os_dylink_directory = {"dylink directory", dl_directory_attach, NULL, 0};
 
