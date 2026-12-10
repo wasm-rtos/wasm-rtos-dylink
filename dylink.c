@@ -10,14 +10,23 @@
 
 #include <string.h>
 
-#define E_MALFORMED "malformed: dylink.0 section"
-#define E_MISSING "unlinkable: dylink.0 dependency is missing"
-#define E_DUPLICATE "unlinkable: duplicate dylink.0 symbol"
-#define E_UNRESOLVED "unlinkable: unresolved dylink.0 symbol"
-#define E_TYPE "unlinkable: dylink.0 symbol type mismatch"
-#define E_UNSUPPORTED "unsupported: dylink.0 feature"
-#define E_MEMORY "exhaustion: out of memory"
-#define E_MEMORY_SIZE "exhaustion: dylink.0 memory too large"
+/* The texts of dylink's reasons, a part: a build that does not list dylink_error_texts carries none. */
+static const char* const g_reason_texts[DYLINK_REASON_END - DYLINK_REASON_BASE - 1] = {
+#define WM_REASON(name, code, text) text,
+#include "dylink_reasons.def"
+#undef WM_REASON
+};
+const WmReasonTexts dylink_error_texts = {&wm_reason_texts, DYLINK_REASON_BASE + 1,
+                                         DYLINK_REASON_END - DYLINK_REASON_BASE - 1, g_reason_texts};
+
+#define E_MALFORMED DYLINK_FAIL(MALFORMED_SECTION)
+#define E_MISSING DYLINK_FAIL(DEPENDENCY_MISSING)
+#define E_DUPLICATE DYLINK_FAIL(DUPLICATE_SYMBOL)
+#define E_UNRESOLVED DYLINK_FAIL(UNRESOLVED_SYMBOL)
+#define E_TYPE DYLINK_FAIL(SYMBOL_TYPE)
+#define E_UNSUPPORTED DYLINK_FAIL(UNSUPPORTED_FEATURE)
+#define E_MEMORY wm_fail(WM_ENOMEM, WM_REASON_OUT_OF_MEMORY)
+#define E_MEMORY_SIZE DYLINK_FAIL(MEMORY_TOO_LARGE)
 
 #define NONE 0xFFFFFFFFu
 #define DEFAULT_STACK_SIZE (64u * 1024u)
@@ -243,7 +252,7 @@ static int read_infos(Reader* r, int has_module, Info** out, uint32_t* count)
     return 1;
 }
 
-static WmResult parse_section(Metadata* m, Reader* r)
+static int parse_section(Metadata* m, Reader* r)
 {
     uint32_t seen = 0;
     while (r->p < r->end)
@@ -275,7 +284,7 @@ static WmResult parse_section(Metadata* m, Reader* r)
         if (!ok || sub.p != sub.end)
             return E_MALFORMED;
     }
-    return seen & (1u << MEM_INFO) ? NULL : E_MALFORMED;
+    return seen & (1u << MEM_INFO) ? 0 : E_MALFORMED;
 }
 
 /* The dylink.0 custom section's contents (it comes first, but any place is accepted). */
@@ -326,7 +335,7 @@ static int unbound_export(const Object* o, const WmExternType* x)
  * exports are not seen from other modules. type is the export's (its
  * global's type and mutability).
  */
-static WmResult find_symbol(State* s, uint8_t kind, const char* name, uint32_t length, WmExtern* found,
+static int find_symbol(State* s, uint8_t kind, const char* name, uint32_t length, WmExtern* found,
                             Object** owner, WmExternType* type)
 {
     int found_weak = 0;
@@ -363,7 +372,7 @@ static WmResult find_symbol(State* s, uint8_t kind, const char* name, uint32_t l
             }
         }
     }
-    return NULL;
+    return 0;
 }
 
 /* A global of the convention's, in the store: it goes with it. */
@@ -384,7 +393,7 @@ static int find_import(const WmModule* m, uint8_t kind, const char* module, uint
 }
 
 /* A global shared by the modules that import it, made like the first import. */
-static WmResult shared_global(State* s, WmGlobal** shared, uint8_t* shared_mutable, const WmExternType* t,
+static int shared_global(State* s, WmGlobal** shared, uint8_t* shared_mutable, const WmExternType* t,
                               uint32_t value, WmGlobal** out)
 {
     if (!*shared)
@@ -397,10 +406,10 @@ static WmResult shared_global(State* s, WmGlobal** shared, uint8_t* shared_mutab
     if (wm_global_type(*shared) != t->type || *shared_mutable != t->mutable_)
         return E_TYPE;
     *out = *shared;
-    return NULL;
+    return 0;
 }
 
-static WmResult global_import(State* s, const WmExternType* t, WmGlobal** out)
+static int global_import(State* s, const WmExternType* t, WmGlobal** out)
 {
     Object* o = s->current;
     const char* name = t->name;
@@ -461,7 +470,7 @@ static WmResult global_import(State* s, const WmExternType* t, WmGlobal** out)
         WmExtern found;
         Object* owner;
         WmExternType x;
-        WmResult result = find_symbol(s, WM_EXTERN_GLOBAL, name, n, &found, &owner, &x);
+        int result = find_symbol(s, WM_EXTERN_GLOBAL, name, n, &found, &owner, &x);
         if (result)
             return result;
         if (!found.as.global)
@@ -475,11 +484,11 @@ static WmResult global_import(State* s, const WmExternType* t, WmGlobal** out)
         else
             *out = found.as.global;
     }
-    return *out ? NULL : E_MEMORY;
+    return *out ? 0 : E_MEMORY;
 }
 
 /* Imports while a module is instantiated: host functions now, other modules' functions after, the rest now. */
-static WmResult resolve(void* context, const char* module, uint32_t module_length, const char* name,
+static int resolve(void* context, const char* module, uint32_t module_length, const char* name,
                         uint32_t name_length, uint8_t kind, WmExtern* out)
 {
     State* s = (State*)context;
@@ -489,7 +498,7 @@ static WmResult resolve(void* context, const char* module, uint32_t module_lengt
     {
         case WM_EXTERN_FUNC:
         {
-            WmResult result = NULL;
+            int result = 0;
             out->as.func = NULL;
             if (s->options && s->options->host)
                 result = s->options->host(s->options->host_context, s->current->module, module, module_length, name,
@@ -503,13 +512,13 @@ static WmResult resolve(void* context, const char* module, uint32_t module_lengt
             if (!is(module, module_length, "env") || !is(name, name_length, "memory") || !s->memory)
                 return E_UNSUPPORTED;
             out->as.memory = s->memory;
-            return NULL;
+            return 0;
         case WM_EXTERN_TABLE:
             if (!is(module, module_length, "env") || !is(name, name_length, "__indirect_function_table") ||
                 !s->table)
                 return E_UNSUPPORTED;
             out->as.table = s->table;
-            return NULL;
+            return 0;
         default:
             if (!find_import(s->current->module, WM_EXTERN_GLOBAL, module, module_length, name, name_length, &t))
                 return E_UNRESOLVED;
@@ -552,7 +561,7 @@ static const char* library_of(const WmExternType* t, uint32_t* length)
  * The libraries a module's function imports name (decisions 4, 5), needed once each; an import the host
  * gives (a native function of that module's name) needs none.
  */
-static WmResult add_imported(State* s, Metadata* m, const WmModule* module)
+static int add_imported(State* s, Metadata* m, const WmModule* module)
 {
     WmExternType t;
     for (uint32_t i = 0; i < wm_module_imports(module, i, &t); ++i)
@@ -580,47 +589,47 @@ static WmResult add_imported(State* s, Metadata* m, const WmModule* module)
             return E_MEMORY;
         ++m->needed_count;
     }
-    return NULL;
+    return 0;
 }
 
 /*
  * Not static, as the engine's wm_fast_ops and wm_paging_ops are not: a compiler that saw every store to it here
  * would call add_imported straight, and link it into every build.
  */
-extern WmResult (*dylink_imported)(State* s, Metadata* m, const WmModule* module);
-WmResult (*dylink_imported)(State* s, Metadata* m, const WmModule* module);
+extern int (*dylink_imported)(State* s, Metadata* m, const WmModule* module);
+int (*dylink_imported)(State* s, Metadata* m, const WmModule* module);
 
-static WmResult import_paths_attach(const WmPart* part)
+static int import_paths_attach(const WmPart* part)
 {
     (void)part;
     g_import_paths = 1;
     dylink_imported = add_imported;
-    return NULL;
+    return 0;
 }
 
 static const WmPartKind import_paths_kind = {"dylink import paths", import_paths_attach, NULL};
 const WmPart dylink_import_paths = &import_paths_kind;
 
-static WmResult providers_attach(const WmPart* part)
+static int providers_attach(const WmPart* part)
 {
     const DylinkProviders* own = (const DylinkProviders*)part;
     g_providers = own->providers;
     g_provider_count = own->providers ? own->count : 0u;
     dylink_imported = add_imported;
-    return NULL;
+    return 0;
 }
 
-static WmResult providers_detach(const WmPart* part)
+static int providers_detach(const WmPart* part)
 {
     (void)part;
     g_providers = NULL;
     g_provider_count = 0u;
-    return NULL;
+    return 0;
 }
 
 const WmPartKind dylink_providers = {"dylink providers", providers_attach, providers_detach};
 
-static WmResult add_object(State* s, const char* name, WmModule* module, int is_main, uint32_t* index)
+static int add_object(State* s, const char* name, WmModule* module, int is_main, uint32_t* index)
 {
     Object* o;
     Reader section;
@@ -628,7 +637,7 @@ static WmResult add_object(State* s, const char* name, WmModule* module, int is_
     if (!name || !module)
         return E_MISSING;
     if (!find_section(module, &section))
-        return "unlinkable: module has no dylink.0 section";
+        return DYLINK_FAIL(NO_SECTION);
     for (uint32_t i = 0; i < s->count; ++i)
         if (s->objects[i].module == module)
             return E_DUPLICATE;
@@ -653,7 +662,7 @@ static WmResult add_object(State* s, const char* name, WmModule* module, int is_
         !(o->bound = (uint8_t*)allocate((size_t)o->func_imports + 1u)))
         return E_MEMORY;
     {
-        WmResult result = parse_section(&o->meta, &section);
+        int result = parse_section(&o->meta, &section);
         return result || !dylink_imported ? result : dylink_imported(s, &o->meta, module);
     }
 }
@@ -686,7 +695,7 @@ static WmModule* find_at(State* s, char* path)
  * that is a path, there (relative: from o's directory); then by its file name, as the finder has it.
  * *path is where it was found, NULL by name.
  */
-static WmResult locate(State* s, uint32_t index, const char* needed, WmModule** out, char** path)
+static int locate(State* s, uint32_t index, const char* needed, WmModule** out, char** path)
 {
     const Object* o = &s->objects[index];
     const char* slash = strrchr(needed, '/');
@@ -719,22 +728,22 @@ static WmResult locate(State* s, uint32_t index, const char* needed, WmModule** 
             release(*path), *path = NULL;
     }
     if (*out)
-        return NULL;
+        return 0;
     return s->options->find(s->options->context, s->store, slash ? slash + 1 : needed, out);
 }
 
 /* Every library the program needs, through the embedder's finder. A cycle is fine: symbols come later. */
-static WmResult collect(State* s, uint32_t index)
+static int collect(State* s, uint32_t index)
 {
     if (s->objects[index].visit)
-        return NULL;
+        return 0;
     s->objects[index].visit = 1;
     for (uint32_t i = 0; i < s->objects[index].meta.needed_count; ++i)
     {
         const char* needed = s->objects[index].meta.needed[i];
         int found = find_dependency(s, needed);
         uint32_t dependency;
-        WmResult result;
+        int result;
         if (found < 0)
         {
             WmModule* module = NULL;
@@ -762,7 +771,7 @@ static WmResult collect(State* s, uint32_t index)
         if ((result = collect(s, dependency)))
             return result;
     }
-    return NULL;
+    return 0;
 }
 
 /* Dependencies before the modules that need them. */
@@ -796,7 +805,7 @@ static int place(uint32_t* cursor, uint32_t align_log2, uint32_t size, uint32_t*
 }
 
 /* The program may define the memory and the table; the libraries import them from env. */
-static WmResult check_object(const Object* o, const WmExternType* memory, const WmExternType* table,
+static int check_object(const Object* o, const WmExternType* memory, const WmExternType* table,
                              uint32_t table_count)
 {
     const Metadata* d = &o->meta;
@@ -816,7 +825,7 @@ static WmResult check_object(const Object* o, const WmExternType* memory, const 
     for (uint32_t i = 0; i < d->import_count; ++i)
         if (d->imports[i].flags & TLS)
             return E_UNSUPPORTED;
-    return NULL;
+    return 0;
 }
 
 static int table_index(const State* s, const WmFunc* f)
@@ -828,7 +837,7 @@ static int table_index(const State* s, const WmFunc* f)
 }
 
 /* Function imports of other modules' code: deps first, so that a re-exported import is bound when it is found. */
-static WmResult link_functions(State* s)
+static int link_functions(State* s)
 {
     for (uint32_t k = 0; k < s->order_count; ++k)
     {
@@ -839,7 +848,7 @@ static WmResult link_functions(State* s)
             WmExtern found;
             Object* owner;
             WmExternType x;
-            WmResult result;
+            int result;
             if (imp.kind != WM_EXTERN_FUNC || o->bound[imp.index] != UNBOUND)
                 continue;
             if ((result = find_symbol(s, WM_EXTERN_FUNC, imp.name, imp.name_length, &found, &owner, &x)))
@@ -851,10 +860,10 @@ static WmResult link_functions(State* s)
             o->bound[imp.index] = BOUND;
         }
     }
-    return NULL;
+    return 0;
 }
 
-static WmResult check_imports(State* s)
+static int check_imports(State* s)
 {
     for (uint32_t oi = 0; oi < s->count; ++oi)
     {
@@ -864,11 +873,11 @@ static WmResult check_imports(State* s)
             if (imp.kind == WM_EXTERN_FUNC && o->bound[imp.index] == UNBOUND && !(import_flags(o, &imp) & BINDING_WEAK))
                 return E_UNRESOLVED;
     }
-    return NULL;
+    return 0;
 }
 
 /* Every exported function of a module's own gets a table entry, unless it has one, so that GOT.func can name it. */
-static WmResult fill_table(State* s, uint32_t cursor)
+static int fill_table(State* s, uint32_t cursor)
 {
     for (uint32_t oi = 0; oi < s->count; ++oi)
     {
@@ -884,7 +893,7 @@ static WmResult fill_table(State* s, uint32_t cursor)
                 return E_UNSUPPORTED;
         }
     }
-    return NULL;
+    return 0;
 }
 
 /*
@@ -906,7 +915,7 @@ static int linker_address(const State* s, const char* name, uint32_t length, uin
     return 1;
 }
 
-static WmResult fill_got(State* s)
+static int fill_got(State* s)
 {
     for (uint32_t i = 0; i < s->got_count; ++i)
     {
@@ -914,7 +923,7 @@ static WmResult fill_got(State* s)
         WmExtern found;
         Object* owner;
         WmExternType x;
-        WmResult result = find_symbol(s, g->func ? WM_EXTERN_FUNC : WM_EXTERN_GLOBAL, g->name, g->name_length,
+        int result = find_symbol(s, g->func ? WM_EXTERN_FUNC : WM_EXTERN_GLOBAL, g->name, g->name_length,
                                       &found, &owner, &x);
         uint64_t value = 0;
         if (result)
@@ -941,30 +950,30 @@ static WmResult fill_got(State* s)
         }
         wm_global_set(g->global, value);
     }
-    return NULL;
+    return 0;
 }
 
 /* An initializer the module may export: no parameters, no results. */
-static WmResult call_optional(WmRuntime* runtime, WmInstance* inst, const char* name, int* found)
+static int call_optional(WmRuntime* runtime, WmInstance* inst, const char* name, int* found)
 {
     WmExtern f;
     const uint8_t *params, *results;
     uint32_t param_count, result_count;
-    *found = wm_instance_export(inst, name, (uint32_t)strlen(name), &f) == NULL && f.kind == WM_EXTERN_FUNC;
+    *found = wm_instance_export(inst, name, (uint32_t)strlen(name), &f) == 0 && f.kind == WM_EXTERN_FUNC;
     if (!*found)
-        return NULL;
+        return 0;
     wm_func_type(f.as.func, &params, &param_count, &results, &result_count);
     if (param_count || result_count)
         return E_TYPE;
     return wm_call(runtime, f.as.func, NULL, NULL);
 }
 
-WmResult dylink_start(Dylink* s, WmRuntime* runtime)
+int dylink_start(Dylink* s, WmRuntime* runtime)
 {
-    WmResult result;
+    int result;
     int found;
     if (s->started)
-        return NULL;
+        return 0;
     s->started = 1;
     for (uint32_t i = 0; i < s->order_count; ++i)
         if ((result = wm_instance_start(s->objects[s->order[i]].instance, runtime)))
@@ -980,7 +989,7 @@ WmResult dylink_start(Dylink* s, WmRuntime* runtime)
         if (!found && (result = call_optional(runtime, inst, "__wasm_call_ctors", &found)))
             return result;
     }
-    return NULL;
+    return 0;
 }
 
 /* The program's own table: it must export it, for the libraries to be given it. */
@@ -1001,7 +1010,7 @@ static int imports_memory(const WmModule* module)
     return wm_module_memories(module, 0, &t) && t.module;
 }
 
-static WmResult build(State* s, WmModule* program)
+static int build(State* s, WmModule* program)
 {
     WmMemory* kept = s->options ? s->options->memory : NULL;
     uint32_t main_index;
@@ -1013,7 +1022,7 @@ static WmResult build(State* s, WmModule* program)
     int page_log2 = -1;
     WmExternType program_memory, program_table;
     int program_has_memory, program_has_table;
-    WmResult result;
+    int result;
     Object* main;
 
     if ((result = add_object(s, "main", program, 1, &main_index)))
@@ -1149,13 +1158,13 @@ static WmResult build(State* s, WmModule* program)
     if ((result = link_functions(s)) || (result = check_imports(s)) || (result = fill_table(s, first_export)) ||
         (result = fill_got(s)))
         return result;
-    return NULL;
+    return 0;
 }
 
-WmResult dylink_build(Dylink** out, WmModule* program, const DylinkOptions* options)
+int dylink_build(Dylink** out, WmModule* program, const DylinkOptions* options)
 {
     State* s;
-    WmResult result;
+    int result;
     *out = NULL;
     WmStore* store = options ? options->store : NULL;
     uint8_t owns_store = 0;

@@ -99,50 +99,50 @@ static struct
     uint32_t length, at;
 } g_state;
 
-static WmResult state_put(void* context, const void* data, uint32_t size)
+static int state_put(void* context, const void* data, uint32_t size)
 {
     (void)context;
     if (g_state.length + size > sizeof(g_state.bytes))
-        return "exhaustion: state too large";
+        return wm_fail(WM_ENOMEM, WM_REASON_NONE); /* state too large */
     memcpy(g_state.bytes + g_state.length, data, size);
     g_state.length += size;
-    return NULL;
+    return 0;
 }
 
-static WmResult state_get(void* context, void* data, uint32_t size)
+static int state_get(void* context, void* data, uint32_t size)
 {
     (void)context;
     if (g_state.at + size > g_state.length)
-        return "malformed: state too short";
+        return wm_fail(WM_EIO, WM_REASON_NONE); /* state too short */
     memcpy(data, g_state.bytes + g_state.at, size);
     g_state.at += size;
-    return NULL;
+    return 0;
 }
 
 /* A page store in RAM: slots of one frame each. */
 #define SLOTS 128
 static uint8_t g_slots[SLOTS][4096];
 
-static OsStatus slot_write(void* context, uint32_t slot, const void* frame)
+static int slot_write(void* context, uint32_t slot, const void* frame)
 {
     (void)context;
     memcpy(g_slots[slot], frame, sizeof(g_slots[slot]));
-    return OS_STATUS_OK;
+    return 0;
 }
 
-static OsStatus slot_read(void* context, uint32_t slot, void* frame)
+static int slot_read(void* context, uint32_t slot, void* frame)
 {
     (void)context;
     memcpy(frame, g_slots[slot], sizeof(g_slots[slot]));
-    return OS_STATUS_OK;
+    return 0;
 }
 
 /* A finder that keeps nothing: each process's library is loaded in its store and goes with it. */
-static WmResult find(void* context, WmStore* store, const char* name, WmModule** out)
+static int find(void* context, WmStore* store, const char* name, WmModule** out)
 {
     (void)context;
     if (strcmp(name, "library.so"))
-        return "unlinkable: no such library";
+        return DYLINK_FAIL(DEPENDENCY_MISSING); /* no such library */
     return wm_module_load(out, store, g_library.bytes, g_library.size);
 }
 
@@ -156,7 +156,7 @@ static uint32_t call(WmRuntime* runtime, WmInstance* instance, const char* name,
 {
     uint32_t value = UINT32_MAX;
     WmFunc* f = function(instance, name);
-    *ok = f && wm_call(runtime, f, &argument, &value) == NULL;
+    *ok = f && wm_call(runtime, f, &argument, &value) == 0;
     return value;
 }
 
@@ -171,25 +171,25 @@ static void alone(const Binary* app)
     WmInstance* instance;
     DylinkOptions options = {NULL, find, NULL, NULL, 16u * 1024u, NULL};
     uint32_t value = 0, argument = 5, attempts;
-    WmResult result;
+    int result;
     int ok;
 
     check(!wm_module_load(&module, NULL, app->bytes, app->size) && dylink_is(module), "the program has dylink.0");
-    check(dylink_build(&process, module, &options) == NULL && (instance = dylink_instance(process)) != NULL,
+    check(dylink_build(&process, module, &options) == 0 && (instance = dylink_instance(process)) != 0,
           "built with its library, none of their code run");
     if (!process || !dylink_instance(process))
         return;
     instance = dylink_instance(process);
-    check(dylink_start(process, runtime) == NULL && dylink_start(process, runtime) == NULL,
+    check(dylink_start(process, runtime) == 0 && dylink_start(process, runtime) == 0,
           "started once; again does nothing");
     wm_set_fuel(runtime, 1);
     result = wm_call(runtime, function(instance, "app_main"), &argument, &value);
-    for (attempts = 0; attempts < 2000 && result == wm_fuel_exhausted; ++attempts)
+    for (attempts = 0; attempts < 2000 && result == WM_STOP_FUEL; ++attempts)
     {
         wm_set_fuel(runtime, 1);
         result = wm_resume(runtime, &value);
     }
-    check(result == NULL && value == 42, "fuel of one instruction at a time, across a call into the library");
+    check(result == 0 && value == 42, "fuel of one instruction at a time, across a call into the library");
     wm_disable_fuel(runtime);
     check(call(runtime, instance, "app_name_char", 1, &ok) == 'V' && ok,
           "the library returns a const char pointer through the shared memory");
@@ -208,12 +208,12 @@ static void alone(const Binary* app)
         g_state.length = g_state.at = 0;
         process = NULL;
         options.store = store;
-        check(dylink_build(&process, module, &options) == NULL && dylink_start(process, runtime) == NULL,
+        check(dylink_build(&process, module, &options) == 0 && dylink_start(process, runtime) == 0,
               "a process built again in a store of the host's, for a swap");
         instance = dylink_instance(process);
         wm_set_fuel(runtime, 20000);
         result = wm_call(runtime, function(instance, "app_saved"), NULL, &value);
-        check(result == wm_fuel_exhausted && wm_snapshot_write_state(runtime, instance, state_put, NULL) == NULL,
+        check(result == WM_STOP_FUEL && wm_snapshot_write_state(runtime, instance, state_put, NULL) == 0,
               "stopped in the library's work, its state written");
         {
             size_t with_records = wm_store_bytes(store);
@@ -230,13 +230,13 @@ static void alone(const Binary* app)
         runtime = again;
         options.memory = kept;
         process = NULL;
-        check(dylink_build(&process, module, &options) == NULL && wm_instance_memory(dylink_instance(process)) == kept &&
-                  wm_snapshot_read(runtime, dylink_instance(process), state_get, NULL) == NULL,
+        check(dylink_build(&process, module, &options) == 0 && wm_instance_memory(dylink_instance(process)) == kept &&
+                  wm_snapshot_read(runtime, dylink_instance(process), state_get, NULL) == 0,
               "built on the kept memory, nothing run, nothing written into it; the state read over it");
         options.memory = NULL;
         options.store = NULL;
         wm_disable_fuel(runtime);
-        check(wm_resume(runtime, &value) == NULL && value == 2,
+        check(wm_resume(runtime, &value) == 0 && value == 2,
               "it goes on and ends with the library's count it had: the library's data was not written again");
         dylink_free(process);
         wm_store_free(store);
@@ -254,46 +254,46 @@ typedef struct Stream
     uint32_t at;
 } Stream;
 
-static OsStatus stream_write(void* context, const void* data, uint32_t size)
+static int stream_write(void* context, const void* data, uint32_t size)
 {
     Stream* s = (Stream*)context;
     uint8_t* more = (uint8_t*)realloc(s->bytes, s->size + size);
     if (!more)
-        return OS_STATUS_OUT_OF_MEMORY;
+        return -WM_ENOMEM;
     memcpy(more + s->size, data, size);
     s->bytes = more;
     s->size += size;
-    return OS_STATUS_OK;
+    return 0;
 }
 
-static OsStatus stream_read(void* context, void* data, uint32_t size)
+static int stream_read(void* context, void* data, uint32_t size)
 {
     Stream* s = (Stream*)context;
     if (size > s->size - s->at)
-        return OS_STATUS_BUFFER_TOO_SMALL;
+        return -WM_ETOOLONG;
     memcpy(data, s->bytes + s->at, size);
     s->at += size;
-    return OS_STATUS_OK;
+    return 0;
 }
 
 static const Binary* g_app;
 
 /* The host's module of a task it created, by the task's name. */
-static OsStatus find_module(void* context, const char* name, const uint8_t** out_bytes, uint32_t* out_size)
+static int find_module(void* context, const char* name, const uint8_t** out_bytes, uint32_t* out_size)
 {
     (void)context, (void)name;
     *out_bytes = g_app->bytes;
     *out_size = g_app->size;
-    return OS_STATUS_OK;
+    return 0;
 }
 
 static uint32_t run_to_end(OsTaskHandle task)
 {
     OsValue value = {0};
-    OsStatus status = OS_STATUS_OK;
-    for (uint32_t i = 0; status == OS_STATUS_OK && i < 4000U && task && os_task_get_state(task) != OS_TASK_DEAD; ++i)
+    int status = 0;
+    for (uint32_t i = 0; status == 0 && i < 4000U && task && os_task_get_state(task) != OS_TASK_DEAD; ++i)
         status = os_schedule();
-    if (!task || os_task_get_state(task) != OS_TASK_DEAD || os_task_get_return_value(task, &value) != OS_STATUS_OK ||
+    if (!task || os_task_get_state(task) != OS_TASK_DEAD || os_task_get_return_value(task, &value) != 0 ||
         value.type != OS_VALUE_TYPE_I32)
         return 0;
     return value.value.i32;
@@ -302,7 +302,7 @@ static uint32_t run_to_end(OsTaskHandle task)
 static OsTaskHandle task_of(const Binary* app, const char* entry, const char* name)
 {
     OsTaskHandle task = NULL;
-    if (os_task_create(&task, app->bytes, app->size, entry, name, 64U * 1024U, OS_TASK_PRIORITY_NORMAL) != OS_STATUS_OK)
+    if (os_task_create(&task, app->bytes, app->size, entry, name, 64U * 1024U, OS_TASK_PRIORITY_NORMAL) != 0)
         return NULL;
     return task;
 }
@@ -373,42 +373,42 @@ static TestFile* fs_file(const char* path)
     return NULL;
 }
 
-static OsStatus fs_stat(void* context, const char* path, OsFsStat* out)
+static int fs_stat(void* context, const char* path, OsFsStat* out)
 {
     TestFile* file = fs_file(path);
     (void)context;
     out->type = file ? OS_FS_TYPE_FILE : OS_FS_TYPE_DIRECTORY;
     out->size = file ? file->size : 0U;
-    return file || path[0] == '\0' || strcmp(path, "lib") == 0 ? OS_STATUS_OK : OS_STATUS_FILE_NOT_FOUND;
+    return file || path[0] == '\0' || strcmp(path, "lib") == 0 ? 0 : -WM_ENOTFOUND;
 }
 
-static OsStatus fs_open(void* context, const char* path, void** out)
+static int fs_open(void* context, const char* path, void** out)
 {
     TestFile* file = fs_file(path);
     (void)context;
     if (!file)
-        return OS_STATUS_FILE_NOT_FOUND;
+        return -WM_ENOTFOUND;
     ++file->opens;
     *out = file;
-    return OS_STATUS_OK;
+    return 0;
 }
 
-static OsStatus fs_read(void* context, void* handle, uint64_t offset, void* buffer, uint32_t length, uint32_t* out)
+static int fs_read(void* context, void* handle, uint64_t offset, void* buffer, uint32_t length, uint32_t* out)
 {
     TestFile* file = (TestFile*)handle;
     (void)context;
     *out = offset >= file->size ? 0U : (uint32_t)(file->size - offset < length ? file->size - offset : length);
     memcpy(buffer, file->bytes + offset, *out);
     g_fs.whole_reads += offset == 0U && *out == file->size;
-    return OS_STATUS_OK;
+    return 0;
 }
 
 static void fs_close(void* context, void* handle) { (void)context, (void)handle; }
 
-static OsStatus fs_read_dir(void* context, const char* path, uint32_t index, OsFsDirEntry* out)
+static int fs_read_dir(void* context, const char* path, uint32_t index, OsFsDirEntry* out)
 {
     (void)context, (void)path, (void)index, (void)out;
-    return OS_STATUS_END_OF_DIRECTORY;
+    return -WM_ENOTFOUND;
 }
 
 static const uint8_t* fs_map(void* context, void* handle, uint64_t* out_size)
@@ -443,9 +443,9 @@ static void directory(const Binary* app)
     g_fs.files[0] = (TestFile){"lib/library.so", g_library.bytes, g_library.size, 0U};
     g_fs.files[1] = (TestFile){"rary.so", g_library.bytes, g_library.size, 0U};
     with_card();
-    check(os_dylink_set_directory("") == OS_STATUS_INVALID_ARGUMENT &&
-              os_dylink_set_directory("sd/lib") == OS_STATUS_INVALID_ARGUMENT &&
-              os_dylink_set_directory("/sd/lib") == OS_STATUS_OK && g_fs.files[0].opens == 0U,
+    check(os_dylink_set_directory("") == -WM_EINVAL &&
+              os_dylink_set_directory("sd/lib") == -WM_EINVAL &&
+              os_dylink_set_directory("/sd/lib") == 0 && g_fs.files[0].opens == 0U,
           "a directory of libraries, absolute; nothing opened when it is set");
 
     g_fs.maps = 1;
@@ -466,10 +466,10 @@ static void directory(const Binary* app)
     g_fs.maps = 0;
     g_second_read = shared_module(app, "a file of the directory, read into RAM");
 
-    check(os_page_store_set(&store) == OS_STATUS_OK, "a page store");
+    check(os_page_store_set(&store) == 0, "a page store");
     swapped = task_of(app, "app_saved", "swapped");
     before = g_fs.whole_reads;
-    check(swapped && os_schedule() == OS_STATUS_OK && os_task_swap_out(swapped) == OS_STATUS_OK,
+    check(swapped && os_schedule() == 0 && os_task_swap_out(swapped) == 0,
           "a task linked with the card's library stopped in its work and swapped out");
     if (changed)
     {
@@ -478,12 +478,12 @@ static void directory(const Binary* app)
         g_fs.files[0].bytes = changed;
         g_fs.files[0].size = g_library.size + (uint32_t)sizeof(custom);
     }
-    check(swapped && os_task_swap_in(swapped) != OS_STATUS_OK && os_task_is_swapped(swapped) &&
+    check(swapped && os_task_swap_in(swapped) != 0 && os_task_is_swapped(swapped) &&
               g_fs.whole_reads == before + 1U,
           "the file changed on the card while it was out: refused, the task stays swapped out with its state");
     g_fs.files[0].bytes = g_library.bytes;
     g_fs.files[0].size = g_library.size;
-    check(swapped && os_task_swap_in(swapped) == OS_STATUS_OK && g_fs.whole_reads == before + 2U &&
+    check(swapped && os_task_swap_in(swapped) == 0 && g_fs.whole_reads == before + 2U &&
               run_to_end(swapped) == 2U,
           "the same file again: it comes back, its library read again (the copies went with the processes), and ends");
 
@@ -522,7 +522,7 @@ static void directory(const Binary* app)
             os_task_delete(fresh);
     }
 
-    check(os_dylink_set_directory("/sd/none") == OS_STATUS_OK && task_of(app, "app_counter", "missing") == NULL,
+    check(os_dylink_set_directory("/sd/none") == 0 && task_of(app, "app_counter", "missing") == NULL,
           "no such file in the directory: the program does not load");
     os_dylink_set_directory(NULL);
     os_shutdown();
@@ -548,19 +548,19 @@ static void kernel(const Binary* app)
     OsTaskHandle first, second, saved, again, missing = NULL;
     uint8_t* image = NULL;
     uint32_t size = 0, written = 0;
-    OsStatus status = OS_STATUS_OK;
+    int status = 0;
 
-    check(os_init(g_dylink, WM_COUNT(g_dylink)) == OS_STATUS_OK, "the kernel, and the loader joins it");
+    check(os_init(g_dylink, WM_COUNT(g_dylink)) == 0, "the kernel, and the loader joins it");
     os_processes_add();
-    check(os_dylink_add_library("library.so", g_library.bytes, g_library.size) == OS_STATUS_OK &&
-              os_dylink_add_library("library.so", g_library.bytes, g_library.size) == OS_STATUS_INVALID_ARGUMENT,
+    check(os_dylink_add_library("library.so", g_library.bytes, g_library.size) == 0 &&
+              os_dylink_add_library("library.so", g_library.bytes, g_library.size) == -WM_EINVAL,
           "a library by its name; the same name again is refused");
     g_second_by_bytes = shared_module(app, "added by bytes");
 
     first = task_of(app, "app_counter", "linked-a");
     second = task_of(app, "app_counter", "linked-b");
     check(first && second, "two tasks of the program");
-    for (uint32_t i = 0; status == OS_STATUS_OK && i < 4000U && first && second &&
+    for (uint32_t i = 0; status == 0 && i < 4000U && first && second &&
                          (os_task_get_state(first) != OS_TASK_DEAD || os_task_get_state(second) != OS_TASK_DEAD);
          ++i)
         status = os_schedule();
@@ -568,25 +568,25 @@ static void kernel(const Binary* app)
           "fuel switches between the two linked tasks");
     {
         OsValue a = {0}, b = {0};
-        check(first && second && os_task_get_return_value(first, &a) == OS_STATUS_OK &&
-                  os_task_get_return_value(second, &b) == OS_STATUS_OK && a.value.i32 == 2U && b.value.i32 == 2U,
+        check(first && second && os_task_get_return_value(first, &a) == 0 &&
+                  os_task_get_return_value(second, &b) == 0 && a.value.i32 == 2U && b.value.i32 == 2U,
               "each has the library's data of its own");
     }
     check(run_to_end(task_of(app, "app_counter", "linked-c")) == 2U, "a later one starts with fresh library data");
 
     /* Saved in the middle of its work, with the library's counter at 1, and read into another task. */
     saved = task_of(app, "app_saved", "saved");
-    check(saved && os_schedule() == OS_STATUS_OK && os_task_get_state(saved) == OS_TASK_READY,
+    check(saved && os_schedule() == 0 && os_task_get_state(saved) == OS_TASK_READY,
           "a linked task stopped by fuel in its work");
-    check(saved && os_task_swap_out(saved) == OS_STATUS_UNSUPPORTED, "it does not swap out yet");
-    check(saved && os_task_get_snapshot_size(saved, &size) == OS_STATUS_OK && size > 0U &&
+    check(saved && os_task_swap_out(saved) == -WM_EUNSUPPORTED, "it does not swap out yet");
+    check(saved && os_task_get_snapshot_size(saved, &size) == 0 && size > 0U &&
               (image = (uint8_t*)malloc(size)) != NULL &&
-              os_task_save_snapshot(saved, image, size, &written) == OS_STATUS_OK && written == size,
+              os_task_save_snapshot(saved, image, size, &written) == 0 && written == size,
           "saved: the program's instance and the library's, one memory, one table");
     if (saved)
         os_task_delete(saved);
     again = task_of(app, "app_saved", "again");
-    check(again && image && os_task_load_snapshot(again, image, written) == OS_STATUS_OK,
+    check(again && image && os_task_load_snapshot(again, image, written) == 0,
           "read into a new task its loader built the same way");
     {
         OsTaskHandle fresh = task_of(app, "app_saved", "fresh");
@@ -602,8 +602,8 @@ static void kernel(const Binary* app)
     {
         /* Processes of one program share its parsed module (kernel decision 9), linked or not. */
         OsTaskHandle a = NULL, b = NULL;
-        check(os_task_spawn(&a, app->bytes, app->size, NULL, 0, 0, 0) == OS_STATUS_OK &&
-                  os_task_spawn(&b, app->bytes, app->size, NULL, 0, 0, 0) == OS_STATUS_OK && os_get_program_count() == 1U,
+        check(os_task_spawn(&a, app->bytes, app->size, NULL, 0, 0, 0) == 0 &&
+                  os_task_spawn(&b, app->bytes, app->size, NULL, 0, 0, 0) == 0 && os_get_program_count() == 1U,
               "two processes of the linked program, one program loaded");
         for (uint32_t i = 0; a && b && i < 4000U &&
                              (os_task_get_state(a) != OS_TASK_DEAD || os_task_get_state(b) != OS_TASK_DEAD);
@@ -615,7 +615,7 @@ static void kernel(const Binary* app)
     }
     {
         OsTaskHandle cancelled = task_of(app, "app_work_only", "cancelled");
-        check(cancelled && os_schedule() == OS_STATUS_OK && os_task_delete(cancelled) == OS_STATUS_OK,
+        check(cancelled && os_schedule() == 0 && os_task_delete(cancelled) == 0,
               "a linked task deleted in the middle of a slice");
     }
     os_shutdown();
@@ -632,13 +632,13 @@ static void kernel(const Binary* app)
         sleeper = task_of(app, "app_saved", "sleeper");
         if (sleeper)
             id = os_task_get_id(sleeper);
-        check(sleeper && os_schedule() == OS_STATUS_OK && os_system_save(stream_write, &stream) == OS_STATUS_OK,
+        check(sleeper && os_schedule() == 0 && os_system_save(stream_write, &stream) == 0,
               "the whole system saved with a linked task in its work");
         os_shutdown();
         os_init(g_kernel, WM_COUNT(g_kernel));
         os_processes_add();
-        check(os_dylink_add() == OS_STATUS_OK &&
-                  os_system_restore(stream_read, &stream, find_module, NULL, 0U) == OS_STATUS_OK,
+        check(os_dylink_add() == 0 &&
+                  os_system_restore(stream_read, &stream, find_module, NULL, 0U) == 0,
               "after the sleep: the kernel, its loader, and the system restored");
         check(run_to_end(os_task_find_by_id(id)) == 2U, "the linked task goes on to its end");
         os_shutdown();
@@ -655,7 +655,7 @@ static void kernel(const Binary* app)
         os_init(g_kernel, WM_COUNT(g_kernel));
         os_processes_add();
         os_dylink_add();
-        check(os_page_store_set(&store) == OS_STATUS_OK, "a page store of 128 frames, 8 of them in RAM");
+        check(os_page_store_set(&store) == 0, "a page store of 128 frames, 8 of them in RAM");
         fresh = task_of(app, "app_saved", "fresh");
         whole = run_to_end(fresh);
         {
@@ -666,8 +666,8 @@ static void kernel(const Binary* app)
                 os_task_delete(probe);
         }
         swapped = task_of(app, "app_saved", "swapped");
-        check(swapped && os_schedule() == OS_STATUS_OK && os_task_get_state(swapped) == OS_TASK_READY &&
-                  os_task_swap_out(swapped) == OS_STATUS_OK && os_task_is_swapped(swapped),
+        check(swapped && os_schedule() == 0 && os_task_get_state(swapped) == OS_TASK_READY &&
+                  os_task_swap_out(swapped) == 0 && os_task_is_swapped(swapped),
               "a linked task stopped inside the library swapped out: its state and frames to the store");
         (void)os_page_get_stats(&stats);
         check(stats.stores > 0U, "its frames were written to the store");
@@ -686,8 +686,8 @@ static void kernel(const Binary* app)
         {
             /* Decision 3: the memory is the task's store's, whichever made it. */
             OsTaskHandle imported = task_of(&g_import, "app_saved", "imported");
-            check(imported && os_schedule() == OS_STATUS_OK && os_task_get_state(imported) == OS_TASK_READY &&
-                      os_task_swap_out(imported) == OS_STATUS_OK && os_task_is_swapped(imported),
+            check(imported && os_schedule() == 0 && os_task_get_state(imported) == OS_TASK_READY &&
+                      os_task_swap_out(imported) == 0 && os_task_is_swapped(imported),
                   "a program importing its memory, which the loader made, swapped out in the library's work");
             check(imported && run_to_end(imported) == 2U && !os_task_is_swapped(imported),
                   "back on the memory its store kept, it ends with the library's count it had (2)");
@@ -701,15 +701,15 @@ static void kernel(const Binary* app)
             OsTaskHandle sleeper = task_of(app, "app_saved", "sleeper");
             uint32_t id = sleeper ? os_task_get_id(sleeper) : 0U;
             g_app = app;
-            check(sleeper && os_schedule() == OS_STATUS_OK && os_task_swap_out(sleeper) == OS_STATUS_OK &&
-                      os_system_save(stream_write, &stream) == OS_STATUS_OK,
+            check(sleeper && os_schedule() == 0 && os_task_swap_out(sleeper) == 0 &&
+                      os_system_save(stream_write, &stream) == 0,
                   "a swapped-out linked task, and the whole system saved");
             os_shutdown();
             os_init(g_kernel, WM_COUNT(g_kernel));
             os_processes_add();
             os_dylink_add();
             os_page_store_set(&store);
-            check(os_system_restore(stream_read, &stream, find_module, NULL, 0U) == OS_STATUS_OK &&
+            check(os_system_restore(stream_read, &stream, find_module, NULL, 0U) == 0 &&
                       run_to_end(os_task_find_by_id(id)) == 2U,
                   "restored after the sleep, it goes on to its end");
             free(stream.bytes);
@@ -718,9 +718,9 @@ static void kernel(const Binary* app)
     }
 
     /* Without the loader the program is an ordinary one, and its imports are nothing the kernel has. */
-    check(os_init(g_kernel, WM_COUNT(g_kernel)) == OS_STATUS_OK &&
+    check(os_init(g_kernel, WM_COUNT(g_kernel)) == 0 &&
               os_task_create(&missing, app->bytes, app->size, "app_counter", "plain", 64U * 1024U,
-                             OS_TASK_PRIORITY_NORMAL) != OS_STATUS_OK &&
+                             OS_TASK_PRIORITY_NORMAL) != 0 &&
               missing == NULL,
           "without the loader the program does not load");
     os_processes_add();
@@ -734,10 +734,10 @@ static Binary g_rpath, g_rpath_absolute, g_import_path, g_chain, g_mid, g_dep;
 static int spawned(const char* path)
 {
     OsTaskHandle task = NULL;
-    OsStatus status = OS_STATUS_OK;
-    if (os_task_spawn_path(&task, path, NULL, 0, 0, 0) != OS_STATUS_OK)
+    int status = 0;
+    if (os_task_spawn_path(&task, path, NULL, 0, 0, 0) != 0)
         return 0;
-    for (uint32_t i = 0; status == OS_STATUS_OK && i < 4000U && os_task_get_state(task) != OS_TASK_DEAD; ++i)
+    for (uint32_t i = 0; status == 0 && i < 4000U && os_task_get_state(task) != OS_TASK_DEAD; ++i)
         status = os_schedule();
     return os_task_get_state(task) == OS_TASK_DEAD && os_task_get_exit_code(task) == 0U;
 }
@@ -794,16 +794,16 @@ static void paths(void)
               shared->opens == 3U,
           "paths: no file where they say: found by the file's name in the library directory");
     check(os_task_create(&task, g_rpath.bytes, g_rpath.size, "app_main", "bytes", 64U * 1024U,
-                         OS_TASK_PRIORITY_NORMAL) == OS_STATUS_OK &&
+                         OS_TASK_PRIORITY_NORMAL) == 0 &&
               run_to_end(task) == 2U && shared->opens == 4U,
           "paths: a program given as bytes has no $ORIGIN: found by the name");
     {
         /* Back from swap the task is built again with its path: the same file. */
         static const OsPageStore store = {&os_page_store, 0U, NULL, SLOTS, 8U, slot_write, slot_read, NULL, NULL, NULL, NULL, NULL};
         beside->name = "apps/game/lib/library.so";
-        check(os_page_store_set(&store) == OS_STATUS_OK &&
-                  os_task_spawn_path(&task, "/sd/apps/game/game.wasm", NULL, 0, 0, 0) == OS_STATUS_OK &&
-                  os_task_swap_out(task) == OS_STATUS_OK && os_task_swap_in(task) == OS_STATUS_OK &&
+        check(os_page_store_set(&store) == 0 &&
+                  os_task_spawn_path(&task, "/sd/apps/game/game.wasm", NULL, 0, 0, 0) == 0 &&
+                  os_task_swap_out(task) == 0 && os_task_swap_in(task) == 0 &&
                   beside->opens == 3U,
               "paths: swapped out and back, its library is opened again where its runtime path says");
         os_task_delete(task);
@@ -816,9 +816,9 @@ static void paths(void)
     {
         /* A native function of that module's name is the host's: the library is not even opened. */
         uint32_t opens = shared->opens + imported->opens;
-        check(wm_part_attach(&g_native_imports.part) == NULL &&
+        check(wm_part_attach(&g_native_imports.part) == 0 &&
                   os_task_create(&task, g_import_path.bytes, g_import_path.size, "app_main", "native", 64U * 1024U,
-                                 OS_TASK_PRIORITY_NORMAL) == OS_STATUS_OK &&
+                                 OS_TASK_PRIORITY_NORMAL) == 0 &&
                   run_to_end(task) == 40U && shared->opens + imported->opens == opens,
               "paths: the host's native function of that module's name is taken before the library");
         os_task_delete(task);
@@ -829,11 +829,11 @@ static void paths(void)
 /* A RAM code store: a library's module gets its image as a program's does (wasm-rtos-vm decision 31). */
 static uint32_t g_code[64U * 1024U / 4U];
 
-static OsStatus code_write(void* context, uint32_t offset, const void* data, uint32_t size)
+static int code_write(void* context, uint32_t offset, const void* data, uint32_t size)
 {
     (void)context;
     memcpy((uint8_t*)g_code + offset, data, size);
-    return OS_STATUS_OK;
+    return 0;
 }
 
 /* Whether this interpreter predecodes, so has records to image: not where UBSan makes it too large. */
@@ -867,18 +867,18 @@ static void code_images(const Binary* app)
     }
     memset(g_code, 0, sizeof(g_code));
     /* library.so stays added by bytes from before: the loader's libraries outlive os_shutdown. */
-    check(os_init(g_dylink, WM_COUNT(g_dylink)) == OS_STATUS_OK && os_code_store_add(&store, 1U) == OS_STATUS_OK,
+    check(os_init(g_dylink, WM_COUNT(g_dylink)) == 0 && os_code_store_add(&store, 1U) == 0,
           "code images: the kernel, the loader and a store");
     /* Written while the task is there: its modules go with its end. */
     task = task_of(app, "app_counter", "imaged");
-    check(task && os_schedule() == OS_STATUS_OK && os_task_get_state(task) != OS_TASK_DEAD, "code images: a linked task runs");
-    for (int i = 0; i < 4 && os_code_store_write_pending() == OS_STATUS_OK; ++i)
+    check(task && os_schedule() == 0 && os_task_get_state(task) != OS_TASK_DEAD, "code images: a linked task runs");
+    for (int i = 0; i < 4 && os_code_store_write_pending() == 0; ++i)
         ;
-    check(os_code_store_get_stats(&store, &stats) == OS_STATUS_OK && stats.images == 2U && stats.mapped == 2U,
+    check(os_code_store_get_stats(&store, &stats) == 0 && stats.images == 2U && stats.mapped == 2U,
           "code images: the program's and the library's are written and mapped");
     check(run_to_end(task) == 2U, "code images: it goes on from them to its end");
-    check(run_to_end(task_of(app, "app_counter", "mapped")) == 2U && os_code_store_get_stats(&store, &stats) == OS_STATUS_OK &&
-              stats.images == 2U && stats.mapped == 4U && os_code_store_write_pending() == OS_STATUS_NO_READY_TASKS,
+    check(run_to_end(task_of(app, "app_counter", "mapped")) == 2U && os_code_store_get_stats(&store, &stats) == 0 &&
+              stats.images == 2U && stats.mapped == 4U && os_code_store_write_pending() == -WM_EEMPTY,
           "code images: a later task maps both, nothing more to write");
     os_shutdown();
 }
@@ -896,7 +896,7 @@ static OS_HOST_FUNCTION(test_out)
     (void)os_host_memory;
     g_out_sum += sum;
     ++g_out_calls;
-    return NULL;
+    return 0;
 }
 
 static const WmHostImport g_test[] = {{"out", "v(i)", test_out}};
@@ -922,11 +922,11 @@ static void providers(void)
     static const DylinkProviders console = {&dylink_providers, console_list, 1U};
     static const DylinkProviders absent = {&dylink_providers, absent_list, 1U};
     OsTaskHandle a, b, task = NULL;
-    check(os_init(g_dylink, WM_COUNT(g_dylink)) == OS_STATUS_OK && wm_part_attach(&g_test_imports.part) == NULL &&
-              os_dylink_add_library("console.so", g_console.bytes, g_console.size) == OS_STATUS_OK,
+    check(os_init(g_dylink, WM_COUNT(g_dylink)) == 0 && wm_part_attach(&g_test_imports.part) == 0 &&
+              os_dylink_add_library("console.so", g_console.bytes, g_console.size) == 0,
           "providers: the kernel, the loader, the host's test table and console.so by bytes");
     check(os_task_create(&task, g_provider_app.bytes, g_provider_app.size, "app_main", "none", 64U * 1024U,
-                         OS_TASK_PRIORITY_NORMAL) != OS_STATUS_OK,
+                         OS_TASK_PRIORITY_NORMAL) != 0,
           "providers: an import from a module no one gives does not link");
     wm_part_attach(&console.part);
     a = task_of(&g_provider_app, "app_main", "provided-a");
@@ -938,10 +938,10 @@ static void providers(void)
     wm_part_detach(&console.part);
     wm_part_attach(&absent.part);
     check(os_task_create(&task, g_provider_app.bytes, g_provider_app.size, "app_main", "absent", 64U * 1024U,
-                         OS_TASK_PRIORITY_NORMAL) != OS_STATUS_OK,
+                         OS_TASK_PRIORITY_NORMAL) != 0,
           "providers: a provider whose library is not there does not link");
     /* Its library still not there: with the host's function it is not even looked for. */
-    check(wm_part_attach(&g_console_imports.part) == NULL && run_to_end(task_of(&g_provider_app, "app_main", "native")) == 40U,
+    check(wm_part_attach(&g_console_imports.part) == 0 && run_to_end(task_of(&g_provider_app, "app_main", "native")) == 40U,
           "providers: the host's native function of the module is taken before the library");
     wm_part_detach(&absent.part);
     os_shutdown();
@@ -964,8 +964,8 @@ static void output_write(void* context, uint32_t task_id, uint32_t fd, const voi
 /* The task's exit code once it ends, or 0xFFFFFFFF when it does not. */
 static uint32_t exit_code(OsTaskHandle task)
 {
-    OsStatus status = OS_STATUS_OK;
-    for (uint32_t i = 0; status == OS_STATUS_OK && i < 100000U && task && os_task_get_state(task) != OS_TASK_DEAD; ++i)
+    int status = 0;
+    for (uint32_t i = 0; status == 0 && i < 100000U && task && os_task_get_state(task) != OS_TASK_DEAD; ++i)
         status = os_schedule();
     return task && os_task_get_state(task) == OS_TASK_DEAD ? os_task_get_exit_code(task) : 0xFFFFFFFFU;
 }
@@ -977,13 +977,13 @@ static void libraries_of_c(void)
     char path[512];
     Binary libc = {NULL, 0};
     OsTaskHandle task = NULL;
-    check(os_init(g_dylink, WM_COUNT(g_dylink)) == OS_STATUS_OK &&
-              os_dylink_add_library("runtime.so", g_runtime.bytes, g_runtime.size) == OS_STATUS_OK,
+    check(os_init(g_dylink, WM_COUNT(g_dylink)) == 0 &&
+              os_dylink_add_library("runtime.so", g_runtime.bytes, g_runtime.size) == 0,
           "C libraries: the kernel, the loader, runtime.so by bytes");
     check(os_task_create(&task, g_runtime_app.bytes, g_runtime_app.size, "app_main", "no-wasi", 64U * 1024U,
-                         OS_TASK_PRIORITY_NORMAL) != OS_STATUS_OK,
+                         OS_TASK_PRIORITY_NORMAL) != 0,
           "C libraries: without WASI added, a library's WASI import is missing");
-    check(wm_part_attach(&os_wasi.part) == NULL && run_to_end(task_of(&g_runtime_app, "app_main", "runtime")) == 64U,
+    check(wm_part_attach(&os_wasi.part) == 0 && run_to_end(task_of(&g_runtime_app, "app_main", "runtime")) == 64U,
           "C libraries: a library's WASI call the kernel lacks answers ENOSYS of its import's type, its second data "
           "segment is where an extended constant expression puts it, the heap's start comes through GOT.mem");
     snprintf(path, sizeof(path), "%s/lib/wasm32-wasip1/libc.so", sysroot ? sysroot : "/opt/homebrew/share/wasi-sysroot");
@@ -997,10 +997,10 @@ static void libraries_of_c(void)
     else
     {
         g_output_size = 0;
-        check(os_output_port_set(&port) == OS_STATUS_OK &&
-                  os_dylink_add_library("libc.so", libc.bytes, libc.size) == OS_STATUS_OK &&
+        check(os_output_port_set(&port) == 0 &&
+                  os_dylink_add_library("libc.so", libc.bytes, libc.size) == 0 &&
                   os_task_create(&task, g_libc_app.bytes, g_libc_app.size, "_start", "libc", 64U * 1024U,
-                                 OS_TASK_PRIORITY_NORMAL) == OS_STATUS_OK &&
+                                 OS_TASK_PRIORITY_NORMAL) == 0 &&
                   exit_code(task) == 7U && g_output_size == 19U && !memcmp(g_output, "hello from libc.so\n", 19U),
               "C libraries: a program built with -fPIC -Wl,-pie and the WASI SDK's libc.so runs: printf, malloc, "
               "fopen answering ENOSYS, its exit code");
@@ -1016,7 +1016,7 @@ static const WmPart* const g_engine[] = {&g_counted.part, &wm_fast};
 int main(void)
 {
     Binary app;
-    if (wm_parts_attach(g_engine, WM_COUNT(g_engine)) != NULL)
+    if (wm_parts_attach(g_engine, WM_COUNT(g_engine)) != 0)
         return 1;
     if (!load("test/program.wasm", &app) || !load("test/library.so", &g_library) ||
         !load("test/program_import.wasm", &g_import) || !load("test/program_rpath.wasm", &g_rpath) ||
