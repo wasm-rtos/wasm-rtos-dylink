@@ -13,7 +13,7 @@ extern "C" {
 #endif
 
 /* The loader joins the kernel (after os_init: os_shutdown forgets loaders). */
-OsStatus os_dylink_add(void);
+int os_dylink_add(void);
 
 /*
  * A shared library under the name programs list as needed. The name and the
@@ -22,7 +22,7 @@ OsStatus os_dylink_add(void);
  * (decisions 2, 3): the engine's, charged to no task, freed with its last
  * instance. A name given again is refused.
  */
-OsStatus os_dylink_add_library(const char* name, const uint8_t* bytes, uint32_t size);
+int os_dylink_add_library(const char* name, const uint8_t* bytes, uint32_t size);
 
 /*
  * The directory of libraries (decision 1): a program, or a library, needing
@@ -38,7 +38,7 @@ OsStatus os_dylink_add_library(const char* name, const uint8_t* bytes, uint32_t 
  * opened. The path, absolute, stays the caller's; a new one is for
  * programs linked after.
  */
-OsStatus os_dylink_set_directory(const char* path);
+int os_dylink_set_directory(const char* path);
 
 #ifdef __cplusplus
 }

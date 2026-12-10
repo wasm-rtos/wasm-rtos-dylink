@@ -1,0 +1,18 @@
+/*
+ * Why dylink.0 linking failed (wasm-rtos-vm decision 37): one line per
+ * reason, its name, the code a call fails with (wm.h, WM_E...) and its text.
+ * dylink's reasons are 0x3000 on; out of memory is the engine's. Included
+ * where a list is made of them: the names (dylink.h), the texts (dylink.c).
+ */
+
+WM_REASON(MALFORMED_SECTION, EBADPROGRAM, "malformed: dylink.0 section")
+WM_REASON(NO_SECTION, EUNLINKABLE, "unlinkable: module has no dylink.0 section")
+WM_REASON(DEPENDENCY_MISSING, EUNLINKABLE, "unlinkable: dylink.0 dependency is missing")
+WM_REASON(DUPLICATE_SYMBOL, EUNLINKABLE, "unlinkable: duplicate dylink.0 symbol")
+WM_REASON(UNRESOLVED_SYMBOL, EUNLINKABLE, "unlinkable: unresolved dylink.0 symbol")
+WM_REASON(SYMBOL_TYPE, EUNLINKABLE, "unlinkable: dylink.0 symbol type mismatch")
+WM_REASON(TOO_MANY_FILES, EUNLINKABLE, "unlinkable: too many dylink.0 library files open")
+WM_REASON(UNSUPPORTED_FEATURE, EUNSUPPORTED, "unsupported: dylink.0 feature")
+WM_REASON(MEMORY_TOO_LARGE, ENOMEM, "exhaustion: dylink.0 memory too large")
+WM_REASON(DIRECTORY_PATH, EINVAL, "invalid: a directory path")
+WM_REASON(LIBRARY_TWICE, EINVAL, "invalid: a library name given twice, or no room for another")

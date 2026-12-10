@@ -101,9 +101,9 @@ one process, nothing run until `dylink_start`.
 ```c
 typedef struct Dylink Dylink;
 /* A library by its needed name: a module the host keeps, or one it loads in store. */
-typedef WmResult (*DylinkFind)(void* context, WmStore* store, const char* name, WmModule** out);
+typedef int (*DylinkFind)(void* context, WmStore* store, const char* name, WmModule** out);
 /* The host's function module imports (its type: wm_module_import_type of module), or *out NULL. */
-typedef WmResult (*DylinkHost)(void* context, const WmModule* module, const char* import_module,
+typedef int (*DylinkHost)(void* context, const WmModule* module, const char* import_module,
                                uint32_t module_length, const char* name, uint32_t name_length, WmFunc** out);
 typedef struct DylinkOptions
 {
@@ -118,10 +118,13 @@ typedef struct DylinkOptions
 } DylinkOptions;
 
 int         dylink_is(const WmModule* module);   /* whether the module has a dylink.0 section */
-WmResult    dylink_build(Dylink** out, WmModule* program, const DylinkOptions* options);   /* made and linked */
-WmResult    dylink_start(Dylink* process, WmRuntime* runtime);   /* start functions, relocations, constructors */
+int         dylink_build(Dylink** out, WmModule* program, const DylinkOptions* options);   /* made and linked */
+int         dylink_start(Dylink* process, WmRuntime* runtime);   /* start functions, relocations, constructors */
 WmInstance* dylink_instance(const Dylink* process);              /* the program's, to call its exports */
 void        dylink_free(Dylink* process);                        /* then free the store */
+/* Failures are -WM_E... (wm.h); why in wm_last_reason(): dylink's reasons are 0x3000 on (dylink_reasons.def), */
+/* DYLINK_REASON_DEPENDENCY_MISSING, DYLINK_REASON_UNRESOLVED_SYMBOL, ...; their texts the part dylink_error_texts. */
+extern const WmReasonTexts dylink_error_texts;
 /* Parts (wm.h), for a host on the interpreter alone or on the kernel: */
 extern const WmPart dylink_import_paths;   /* our extension: a library named by its imports' module (decision 4) */
 typedef struct DylinkProvider { const char* module; const char* library; } DylinkProvider;

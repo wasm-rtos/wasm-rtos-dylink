@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Errors are the engine's codes** (wasm-rtos-vm decision 37): every call
+  returns 0 or `-WM_E...`; dylink's reasons are 0x3000 on
+  (`dylink_reasons.def`), their texts the part `dylink_error_texts`.
+
 - **Parts** (the engine's decision 35, the kernel's 23): the loader and
   what it is given are parts of the host's list, constant structures
   whose first field is their kind: the loader `os_dylink_loader` (an

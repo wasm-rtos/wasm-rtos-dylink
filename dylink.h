@@ -17,6 +17,29 @@
 
 #include "wm.h"
 
+/*
+ * dylink's reasons (wasm-rtos-vm decision 37), 0x3000 on: why a link
+ * failed, in wm_last_reason() beside the code; their texts are the part
+ * dylink_error_texts. DYLINK_CODE_OF_x is the code reason x fails with.
+ */
+enum
+{
+    DYLINK_REASON_BASE = 0x3000,
+#define WM_REASON(name, code, text) DYLINK_REASON_##name,
+#include "dylink_reasons.def"
+#undef WM_REASON
+    DYLINK_REASON_END
+};
+enum
+{
+#define WM_REASON(name, code, text) DYLINK_CODE_OF_##name = WM_##code,
+#include "dylink_reasons.def"
+#undef WM_REASON
+};
+/* Fails with a reason of dylink_reasons.def: wm_fail with its code, -code returned. */
+#define DYLINK_FAIL(name) wm_fail(DYLINK_CODE_OF_##name, DYLINK_REASON_##name)
+extern const WmReasonTexts dylink_error_texts;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -32,10 +55,10 @@ typedef struct Dylink Dylink;
  * loads in store for this process alone (wm_module_load_in), freed with it.
  * The process never frees a module.
  */
-typedef WmResult (*DylinkFind)(void* context, WmStore* store, const char* name, WmModule** out);
+typedef int (*DylinkFind)(void* context, WmStore* store, const char* name, WmModule** out);
 
 /* The host's function module imports (its type: wm_module_import_type of module), or *out NULL. */
-typedef WmResult (*DylinkHost)(void* context, const WmModule* module, const char* import_module,
+typedef int (*DylinkHost)(void* context, const WmModule* module, const char* import_module,
                                uint32_t module_length, const char* name, uint32_t name_length, WmFunc** out);
 
 /* A library that gives the functions programs import from a module (decision 5): a name or path, as in "needed". */
@@ -116,9 +139,9 @@ int dylink_is(const WmModule* module);
  * finder's. The process is kept on failure too, so that dylink_free
  * releases it. The options need not outlive the call.
  */
-WmResult dylink_build(Dylink** out, WmModule* program, const DylinkOptions* options);
+int dylink_build(Dylink** out, WmModule* program, const DylinkOptions* options);
 /* Start functions, data relocations and constructors, dependencies first; once. */
-WmResult dylink_start(Dylink* process, WmRuntime* runtime);
+int dylink_start(Dylink* process, WmRuntime* runtime);
 /* The program's instance. */
 WmInstance* dylink_instance(const Dylink* process);
 void dylink_free(Dylink* process);
