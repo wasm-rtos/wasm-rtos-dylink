@@ -9,8 +9,9 @@ cd "$(dirname "$0")/.."
 KERNEL="$(cd "${KERNEL:-../wasm-rtos}" && pwd)"
 VM="$(cd "${VM:-$KERNEL/vm}" && pwd)"
 rm -rf build && mkdir -p build
-# Each part's include/ (the test also reads the kernel's own source/os_internal.h).
-includes=(-I. -I"$KERNEL/include" -I"$KERNEL/hw/include" -I"$VM/include" -I"$KERNEL/source")
+# Each part's include/ (the test also reads the kernel's own source/os_internal.h, and the interpreter's
+# wm_internal.h for a second engine).
+includes=(-I. -I"$KERNEL/include" -I"$KERNEL/hw/include" -I"$VM/include" -I"$KERNEL/source" -I"$VM/source")
 fail=0
 for mode in "-fsanitize=address,undefined" "-fsanitize=address" "-fsanitize=address -DWM_MEMORY_ALWAYS_PAGED=1" \
     "-fsanitize=address -DWM_STORE_BYTES=1"; do
