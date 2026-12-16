@@ -83,7 +83,10 @@ functions (wasm-rtos-vm decision 23: `wm_module_imports`,
 
 /* Parts of the host's list (os_init, or wm_part_attach later); dylink.h's import paths and providers too: */
 extern const OsLoader os_dylink_loader;   /* &os_dylink_loader.part: then tasks of dylink.0 programs link */
-/* A library under the name programs list as needed; the name and bytes stay the host's while programs use them. */
+/*
+ * A library under the name programs list as needed; the name and bytes stay the host's while programs use them.
+ * Libraries outlive os_shutdown: listed again the same, it is the one kept. These parts are the default engine's.
+ */
 typedef struct OsDylinkLibrary { WmPart part; const char* name; const uint8_t* bytes; uint32_t size; } OsDylinkLibrary;
 /*
  * Library files, and their directory: libui.so is <path>/libui.so unless a module's runtime path (-rpath,

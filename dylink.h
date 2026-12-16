@@ -94,7 +94,9 @@ typedef struct DylinkOptions
      * when the program imports them, globals, and its own records, which
      * dylink_free frees; the rest goes with the store (wm_store_free), or all
      * but the memory (wm_store_release). NULL: a store of the process's own,
-     * which dylink_free frees.
+     * in the program's engine, which dylink_free frees. A store of another
+     * engine than the program's is refused before any library is looked for
+     * (decision 9). A failure's reason is kept in the store's engine.
      */
     WmStore* store;
     /*

@@ -670,3 +670,106 @@ none.
   extended constant expressions, the kernel giving no module, no linker
   addresses through `GOT.mem`.
 - 94 checks in each build (89 with UBSan).
+
+## 7. The linker passes the process store to allocations
+
+The linker passes the process store to its metadata reader, its path
+builder and the routines that allocate records. A finder can build a
+different process while looking for a library without changing the
+owner of subsequent allocations in the outer process.
+
+The optional import policy retains the attached provider descriptor.
+The kernel adapter keeps its library and file registries with their
+directory configuration.
+
+The store-accounting test compares an ordinary build with one that
+builds a second process from inside its finder. The outer store
+retains the same charge in both cases.
+
+## 8. A library's module in each engine
+
+A process is built in its task's store, and a store belongs to an
+engine (wasm-rtos-vm decision 66). The loader keeps, for each library
+added by bytes and each open file, a list of modules, one in each
+engine, loaded with `wm_module_load_in` in the engine of the store the
+search is for. Processes of one engine share its module, as before;
+a process of another engine gets a module of its own, and the
+interpreter refuses to instantiate one engine's module in another's
+store.
+
+A file's image is one for its contents, whatever the engine: it is
+opened by the first module that needs it and closed when the last
+module reading it goes. A file replaced on the card is still matched by
+its contents: new processes open the new contents, running ones keep
+the image they were linked with until their modules go.
+
+The search fails and reads "not found" in the engine it searches for,
+so a library missing for one engine leaves the reasons of the others.
+
+The test builds processes of the loader in stores of the default engine
+and of a second one: one image read for both, a module each, the second
+engine's shared by its two stores, a store of the default engine
+refusing the second engine's module, the image kept while either
+engine's module reads it and closed after the last, a replaced file,
+a library missing for one engine, and a library added by bytes.
+Loading into the default engine, an image per engine, or the reason
+kept in the default engine each make it fail.
+
+## 9. What a build found is held for that build
+
+A library's module is freed when its last instance goes. A build that
+fails after finding a library but before making its instance never made
+one, so the module, and a file's image, stayed in the loader's cache:
+a file replaced and failing again kept one slot each time, until no
+library file could be opened.
+
+Each build of the loader now holds what it finds, a bit for it in the
+module's record; builds nest (a finder may build another process while
+it looks), so a bit is a build's depth, at most 32. When a build ends,
+its bit is cleared, and a module no process links and no build in
+progress holds goes, with a file's image once no module reads it. A
+module whose last instance goes while a build still holds it waits for
+that build.
+
+`dylink_build` builds a process in its program's engine: without a store
+it makes one there (`wm_store_new_in`), and a store of another engine is
+refused before any library is looked for
+(`DYLINK_REASON_STORE_OF_OTHER_ENGINE`). Its failures keep their reason
+in the engine of the process's store; the default engine's reasons are
+what they were.
+
+The test fails a build ten times after a library was found, each time
+with new contents of its file, and once more by bytes, and checks that
+nothing is left and the same build links once the missing library is
+there. A build nested in another's search fails, or links and is freed,
+while the outer build holds the module it found: the outer one links
+it. A second engine's process gets its own store, its reasons and a
+clean cache, and a store of the default engine is refused for it.
+Removing the release, ignoring a nested build's hold, not waiting for a
+build in progress, the engine check, the store's engine or the reasons'
+engine each make it fail.
+
+## 10. The files' code is linked only with a directory
+
+Decisions 8 and 9 released a module and settled a build through the
+file cache directly: closing a file's image and walking the cache were
+reachable from every build, so a system that never sets a directory of
+libraries linked the cache and the kernel's file system with it. On a
+Black Pill board check that was 2,408 bytes of RAM (`fs_state`, 2,184;
+`g_file_cache`, 224) and 112 bytes of flash, and the same RAM on an
+ESP32.
+
+`os_dylink_set_directory` sets, with the file finder, the two places
+the files take part in: closing an image once no module reads it, and
+settling what an ended build found in the cache. A build without a
+directory calls neither, and none of the files' code nor the file
+system is linked, as before decision 8.
+
+Measured, `blackpill-os-nano` built from the same trees: flash 210,696
+to 210,584 bytes, RAM 123,544 to 121,144 bytes, the RAM of the revisions
+before these decisions; `fs_state`, `g_file_cache` and
+`os_fs_image_close` are no longer in the firmware. `esp32dev-test-nano`:
+455,612 to 455,488 bytes of flash, 34,444 to 32,044 bytes of RAM. The
+test now checks a system with no directory first: a library not added
+by bytes is missing and no file is opened. A directory that does not
+set the settling of files makes the file tests fail.

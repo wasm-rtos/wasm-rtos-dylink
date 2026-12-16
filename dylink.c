@@ -19,14 +19,16 @@ static const char* const g_reason_texts[DYLINK_REASON_END - DYLINK_REASON_BASE -
 const WmReasonTexts dylink_error_texts = {&wm_reason_texts, DYLINK_REASON_BASE + 1,
                                          DYLINK_REASON_END - DYLINK_REASON_BASE - 1, g_reason_texts};
 
-#define E_MALFORMED DYLINK_FAIL(MALFORMED_SECTION)
-#define E_MISSING DYLINK_FAIL(DEPENDENCY_MISSING)
-#define E_DUPLICATE DYLINK_FAIL(DUPLICATE_SYMBOL)
-#define E_UNRESOLVED DYLINK_FAIL(UNRESOLVED_SYMBOL)
-#define E_TYPE DYLINK_FAIL(SYMBOL_TYPE)
-#define E_UNSUPPORTED DYLINK_FAIL(UNSUPPORTED_FEATURE)
-#define E_MEMORY wm_fail(WM_ENOMEM, WM_REASON_OUT_OF_MEMORY)
-#define E_MEMORY_SIZE DYLINK_FAIL(MEMORY_TOO_LARGE)
+/* A failure of the process s builds, kept in the engine of its store (decision 9). */
+#define FAIL(name) wm_fail_in(wm_store_engine(s->store), DYLINK_CODE_OF_##name, DYLINK_REASON_##name)
+#define E_MALFORMED FAIL(MALFORMED_SECTION)
+#define E_MISSING FAIL(DEPENDENCY_MISSING)
+#define E_DUPLICATE FAIL(DUPLICATE_SYMBOL)
+#define E_UNRESOLVED FAIL(UNRESOLVED_SYMBOL)
+#define E_TYPE FAIL(SYMBOL_TYPE)
+#define E_UNSUPPORTED FAIL(UNSUPPORTED_FEATURE)
+#define E_MEMORY wm_fail_in(wm_store_engine(s->store), WM_ENOMEM, WM_REASON_OUT_OF_MEMORY)
+#define E_MEMORY_SIZE FAIL(MEMORY_TOO_LARGE)
 
 #define NONE 0xFFFFFFFFu
 #define DEFAULT_STACK_SIZE (64u * 1024u)
@@ -140,15 +142,10 @@ struct Dylink
 
 typedef Dylink State;
 
-/* The store the process being built makes its records in: they are freed by dylink_free, before the store. */
-static WmStore* g_records;
-
-/* As wm_allocate, a new record charged to that store. */
-static void* grow(void* p, size_t size) { return wm_store_allocate(g_records, p, size); }
-
-static void* allocate(size_t size)
+/* A new linker record belongs to the process whose store was supplied. */
+static void* allocate(WmStore* store, size_t size)
 {
-    void* p = grow(NULL, size ? size : 1u);
+    void* p = wm_store_allocate(store, NULL, size ? size : 1u);
     if (p)
         memset(p, 0, size);
     return p;
@@ -168,6 +165,7 @@ typedef struct Reader
 {
     const uint8_t* p;
     const uint8_t* end;
+    WmStore* store;
 } Reader;
 
 static int read_u32(Reader* r, uint32_t* out)
@@ -187,9 +185,9 @@ static int read_u32(Reader* r, uint32_t* out)
     return 1;
 }
 
-static char* copy_name(const char* name, uint32_t length)
+static char* copy_name(WmStore* store, const char* name, uint32_t length)
 {
-    char* copy = (char*)allocate((size_t)length + 1u);
+    char* copy = (char*)allocate(store, (size_t)length + 1u);
     if (copy)
         memcpy(copy, name, length);
     return copy;
@@ -200,7 +198,7 @@ static int read_string(Reader* r, char** out)
     uint32_t length;
     if (!read_u32(r, &length) || length > (uint32_t)(r->end - r->p))
         return 0;
-    *out = copy_name((const char*)r->p, length);
+    *out = copy_name(r->store, (const char*)r->p, length);
     r->p += length;
     return *out != NULL;
 }
@@ -209,7 +207,7 @@ static int read_string(Reader* r, char** out)
 static int read_strings(Reader* r, char*** out, uint32_t* count)
 {
     int ok = read_u32(r, count) && *count <= (uint32_t)(r->end - r->p) &&
-             (*out = (char**)allocate(((size_t)*count + 1u) * sizeof(char*))) != NULL;
+             (*out = (char**)allocate(r->store, ((size_t)*count + 1u) * sizeof(char*))) != NULL;
     for (uint32_t i = 0; ok && i < *count; ++i)
         ok = read_string(r, &(*out)[i]);
     return ok;
@@ -242,7 +240,7 @@ static int read_infos(Reader* r, int has_module, Info** out, uint32_t* count)
 {
     if (!read_u32(r, count) || *count > (uint32_t)(r->end - r->p))
         return 0;
-    *out = (Info*)allocate(((size_t)*count + 1u) * sizeof(Info));
+    *out = (Info*)allocate(r->store, ((size_t)*count + 1u) * sizeof(Info));
     if (!*out)
         return 0;
     for (uint32_t i = 0; i < *count; ++i)
@@ -252,13 +250,13 @@ static int read_infos(Reader* r, int has_module, Info** out, uint32_t* count)
     return 1;
 }
 
-static int parse_section(Metadata* m, Reader* r)
+static int parse_section(const State* s, Metadata* m, Reader* r)
 {
     uint32_t seen = 0;
     while (r->p < r->end)
     {
         uint32_t type, size;
-        Reader sub;
+        Reader sub = *r;
         int ok = 1;
         if (!read_u32(r, &type) || !read_u32(r, &size) || size > (uint32_t)(r->end - r->p) ||
             (type < 32u && (seen & (1u << type))))
@@ -447,7 +445,7 @@ static int global_import(State* s, const WmExternType* t, WmGlobal** out)
         if (s->got_count == s->got_capacity)
         {
             uint32_t capacity = s->got_capacity ? s->got_capacity * 2u : 16u;
-            Got* entries = (Got*)grow(s->got, capacity * sizeof(Got));
+            Got* entries = (Got*)wm_store_allocate(s->store, s->got, capacity * sizeof(Got));
             if (!entries)
                 return E_MEMORY;
             s->got = entries;
@@ -536,11 +534,16 @@ static int find_dependency(State* s, const char* name)
     return -1;
 }
 
-/* Set by the part dylink_import_paths: an import's module ending in ".so" names that library (decision 4). */
-static uint8_t g_import_paths;
-/* The host's (the part dylink_providers): decision 5. */
-static const DylinkProvider* g_providers;
-static uint32_t g_provider_count;
+/* Linker import policy is installed by the host's optional parts. */
+typedef struct DylinkImports
+{
+    const DylinkProviders* providers;
+    int (*imported)(State* state, Metadata* metadata, const WmModule* module);
+    uint8_t import_paths;
+} DylinkImports;
+
+/* The indirect entry keeps optional import discovery out of the base loader. */
+DylinkImports dylink_imports;
 
 /*
  * The library that gives a function import, as needed names one: a provider's of its module (decision 5),
@@ -549,10 +552,11 @@ static uint32_t g_provider_count;
 static const char* library_of(const WmExternType* t, uint32_t* length)
 {
     *length = t->module_length;
-    for (uint32_t i = 0; i < g_provider_count; ++i)
-        if (is(t->module, t->module_length, g_providers[i].module))
-            return *length = (uint32_t)strlen(g_providers[i].library), g_providers[i].library;
-    return g_import_paths && t->module_length >= 4u && !memcmp(t->module + t->module_length - 3u, ".so", 3u)
+    const DylinkProviders* providers = dylink_imports.providers;
+    for (uint32_t i = 0; providers && providers->providers && i < providers->count; ++i)
+        if (is(t->module, t->module_length, providers->providers[i].module))
+            return *length = (uint32_t)strlen(providers->providers[i].library), providers->providers[i].library;
+    return dylink_imports.import_paths && t->module_length >= 4u && !memcmp(t->module + t->module_length - 3u, ".so", 3u)
                ? t->module
                : NULL;
 }
@@ -581,53 +585,50 @@ static int add_imported(State* s, Metadata* m, const WmModule* module)
             ++k;
         if (k < m->needed_count)
             continue;
-        if (!(needed = (char**)grow(m->needed, ((size_t)m->needed_count + 2u) * sizeof(char*))))
+        if (!(needed = (char**)wm_store_allocate(s->store, m->needed, ((size_t)m->needed_count + 2u) * sizeof(char*))))
             return E_MEMORY;
         m->needed = needed;
         needed[m->needed_count + 1u] = NULL;
-        if (!(needed[m->needed_count] = copy_name(library, length)))
+        if (!(needed[m->needed_count] = copy_name(s->store, library, length)))
             return E_MEMORY;
         ++m->needed_count;
     }
     return 0;
 }
 
-/*
- * Not static, as the engine's wm_fast_ops and wm_paging_ops are not: a compiler that saw every store to it here
- * would call add_imported straight, and link it into every build.
- */
-extern int (*dylink_imported)(State* s, Metadata* m, const WmModule* module);
-int (*dylink_imported)(State* s, Metadata* m, const WmModule* module);
-
-static int import_paths_attach(const WmPart* part)
+static int import_paths_attach(WmEngine* engine, const WmPart* part)
 {
+    (void)engine;
     (void)part;
-    g_import_paths = 1;
-    dylink_imported = add_imported;
+    dylink_imports.import_paths = 1;
+    dylink_imports.imported = add_imported;
     return 0;
 }
 
-static const WmPartKind import_paths_kind = {"dylink import paths", import_paths_attach, NULL, 0};
+static const WmPartKind import_paths_kind = {"dylink import paths", import_paths_attach, NULL, 0, 1};
 const WmPart dylink_import_paths = &import_paths_kind;
 
-static int providers_attach(const WmPart* part)
+static int providers_attach(WmEngine* engine, const WmPart* part)
 {
-    const DylinkProviders* own = (const DylinkProviders*)part;
-    g_providers = own->providers;
-    g_provider_count = own->providers ? own->count : 0u;
-    dylink_imported = add_imported;
+    (void)engine;
+    dylink_imports.providers = (const DylinkProviders*)part;
+    dylink_imports.imported = add_imported;
     return 0;
 }
 
-static int providers_detach(const WmPart* part)
+static int providers_detach(WmEngine* engine, const WmPart* part)
 {
-    (void)part;
-    g_providers = NULL;
-    g_provider_count = 0u;
+    (void)engine;
+    if (dylink_imports.providers == (const DylinkProviders*)part)
+    {
+        dylink_imports.providers = NULL;
+        if (!dylink_imports.import_paths)
+            dylink_imports.imported = NULL;
+    }
     return 0;
 }
 
-const WmPartKind dylink_providers = {"dylink providers", providers_attach, providers_detach, 0};
+const WmPartKind dylink_providers = {"dylink providers", providers_attach, providers_detach, 0, 1};
 
 static int add_object(State* s, const char* name, WmModule* module, int is_main, uint32_t* index)
 {
@@ -637,14 +638,14 @@ static int add_object(State* s, const char* name, WmModule* module, int is_main,
     if (!name || !module)
         return E_MISSING;
     if (!find_section(module, &section))
-        return DYLINK_FAIL(NO_SECTION);
+        return FAIL(NO_SECTION);
     for (uint32_t i = 0; i < s->count; ++i)
         if (s->objects[i].module == module)
             return E_DUPLICATE;
     if (s->count == s->capacity)
     {
         uint32_t capacity = s->capacity ? s->capacity * 2u : 4u;
-        Object* objects = (Object*)grow(s->objects, capacity * sizeof(Object));
+        Object* objects = (Object*)wm_store_allocate(s->store, s->objects, capacity * sizeof(Object));
         if (!objects)
             return E_MEMORY;
         s->objects = objects;
@@ -658,20 +659,21 @@ static int add_object(State* s, const char* name, WmModule* module, int is_main,
     *index = s->count++;
     for (uint32_t i = 0; i < wm_module_imports(module, i, &t); ++i)
         o->func_imports += t.kind == WM_EXTERN_FUNC;
-    if (!(o->name = copy_name(name, (uint32_t)strlen(name))) ||
-        !(o->bound = (uint8_t*)allocate((size_t)o->func_imports + 1u)))
+    if (!(o->name = copy_name(s->store, name, (uint32_t)strlen(name))) ||
+        !(o->bound = (uint8_t*)allocate(s->store, (size_t)o->func_imports + 1u)))
         return E_MEMORY;
     {
-        int result = parse_section(&o->meta, &section);
-        return result || !dylink_imported ? result : dylink_imported(s, &o->meta, module);
+        section.store = s->store;
+        int result = parse_section(s, &o->meta, &section);
+        return result || !dylink_imports.imported ? result : dylink_imports.imported(s, &o->meta, module);
     }
 }
 
 /* dir, then name, one '/' between: a record of the process's, or NULL. */
-static char* join(const char* dir, size_t dir_length, const char* name)
+static char* join(WmStore* store, const char* dir, size_t dir_length, const char* name)
 {
     size_t length = strlen(name);
-    char* path = (char*)allocate(dir_length + length + 2u);
+    char* path = (char*)allocate(store, dir_length + length + 2u);
     if (path)
     {
         memcpy(path, dir, dir_length);
@@ -706,9 +708,9 @@ static int locate(State* s, uint32_t index, const char* needed, WmModule** out, 
     if (slash)
     {
         if (needed[0] == '/')
-            *path = copy_name(needed, (uint32_t)strlen(needed));
+            *path = copy_name(s->store, needed, (uint32_t)strlen(needed));
         else if (last)
-            *path = join(o->path, origin, needed);
+            *path = join(s->store, o->path, origin, needed);
         if (!(*out = find_at(s, *path)))
             release(*path), *path = NULL;
     }
@@ -718,12 +720,12 @@ static int locate(State* s, uint32_t index, const char* needed, WmModule** out, 
         if (!strncmp(dir, "$ORIGIN", 7u) && (dir[7] == '/' || dir[7] == '\0'))
         {
             /* "$ORIGIN/lib": o's directory and the rest. */
-            char* where = last ? join(o->path, origin, dir[7] ? dir + 8 : "") : NULL;
-            *path = where ? join(where, strlen(where) - (dir[7] ? 0u : 1u), needed) : NULL;
+            char* where = last ? join(s->store, o->path, origin, dir[7] ? dir + 8 : "") : NULL;
+            *path = where ? join(s->store, where, strlen(where) - (dir[7] ? 0u : 1u), needed) : NULL;
             release(where);
         }
         else if (dir[0] == '/')
-            *path = join(dir, strlen(dir), needed);
+            *path = join(s->store, dir, strlen(dir), needed);
         if (!(*out = find_at(s, *path)))
             release(*path), *path = NULL;
     }
@@ -805,8 +807,8 @@ static int place(uint32_t* cursor, uint32_t align_log2, uint32_t size, uint32_t*
 }
 
 /* The program may define the memory and the table; the libraries import them from env. */
-static int check_object(const Object* o, const WmExternType* memory, const WmExternType* table,
-                             uint32_t table_count)
+static int check_object(const State* s, const Object* o, const WmExternType* memory,
+                        const WmExternType* table, uint32_t table_count)
 {
     const Metadata* d = &o->meta;
     if (memory && (memory->module ? !is(memory->module, memory->module_length, "env") ||
@@ -954,7 +956,7 @@ static int fill_got(State* s)
 }
 
 /* An initializer the module may export: no parameters, no results. */
-static int call_optional(WmRuntime* runtime, WmInstance* inst, const char* name, int* found)
+static int call_optional(const State* s, WmRuntime* runtime, WmInstance* inst, const char* name, int* found)
 {
     WmExtern f;
     const uint8_t *params, *results;
@@ -979,14 +981,14 @@ int dylink_start(Dylink* s, WmRuntime* runtime)
         if ((result = wm_instance_start(s->objects[s->order[i]].instance, runtime)))
             return result;
     for (uint32_t i = 0; i < s->order_count; ++i)
-        if ((result = call_optional(runtime, s->objects[s->order[i]].instance, "__wasm_apply_data_relocs", &found)))
+        if ((result = call_optional(s, runtime, s->objects[s->order[i]].instance, "__wasm_apply_data_relocs", &found)))
             return result;
     for (uint32_t i = 0; i < s->order_count; ++i)
     {
         WmInstance* inst = s->objects[s->order[i]].instance;
-        if ((result = call_optional(runtime, inst, "_initialize", &found)))
+        if ((result = call_optional(s, runtime, inst, "_initialize", &found)))
             return result;
-        if (!found && (result = call_optional(runtime, inst, "__wasm_call_ctors", &found)))
+        if (!found && (result = call_optional(s, runtime, inst, "__wasm_call_ctors", &found)))
             return result;
     }
     return 0;
@@ -1028,11 +1030,11 @@ static int build(State* s, WmModule* program)
     if ((result = add_object(s, "main", program, 1, &main_index)))
         return result;
     if (s->options && s->options->path &&
-        !(s->objects[main_index].path = copy_name(s->options->path, (uint32_t)strlen(s->options->path))))
+        !(s->objects[main_index].path = copy_name(s->store, s->options->path, (uint32_t)strlen(s->options->path))))
         return E_MEMORY;
     if ((result = collect(s, main_index)))
         return result;
-    if (!(s->order = (uint32_t*)allocate(s->count * sizeof(uint32_t))))
+    if (!(s->order = (uint32_t*)allocate(s->store, s->count * sizeof(uint32_t))))
         return E_MEMORY;
     for (uint32_t i = 0; i < s->count; ++i)
         s->objects[i].visit = 0;
@@ -1045,7 +1047,7 @@ static int build(State* s, WmModule* program)
         WmExternType memory, table, x;
         uint32_t memories = wm_module_memories(o->module, 0, &memory);
         uint32_t tables = wm_module_tables(o->module, 0, &table);
-        if ((result = check_object(o, memories ? &memory : NULL, tables ? &table : NULL, tables)))
+        if ((result = check_object(s, o, memories ? &memory : NULL, tables ? &table : NULL, tables)))
             return result;
         if (!place(&memory_cursor, o->meta.memory_align, o->meta.memory_size, &o->memory_base) ||
             !place(&table_cursor, o->meta.table_align, o->meta.table_size, &o->table_base))
@@ -1167,30 +1169,33 @@ int dylink_build(Dylink** out, WmModule* program, const DylinkOptions* options)
     int result;
     *out = NULL;
     WmStore* store = options ? options->store : NULL;
+    WmEngine* engine;
     uint8_t owns_store = 0;
     if (!program)
-        return E_MISSING;
-    /* Without one given, a store of the process's own, freed with it. */
+        return DYLINK_FAIL(DEPENDENCY_MISSING);
+    /* The process is the program's engine's (decision 9): a store of another is refused before any search. */
+    engine = wm_module_engine(program);
+    if (store && wm_store_engine(store) != engine)
+        return wm_fail_in(wm_store_engine(store), DYLINK_CODE_OF_STORE_OF_OTHER_ENGINE,
+                          DYLINK_REASON_STORE_OF_OTHER_ENGINE);
+    /* Without one given, a store of the process's own in that engine, freed with it. */
     if (!store)
     {
-        if (!(store = wm_store_new(NULL)))
-            return E_MEMORY;
+        if (!(store = wm_store_new_in(engine, NULL)))
+            return wm_fail_in(engine, WM_ENOMEM, WM_REASON_OUT_OF_MEMORY);
         owns_store = 1;
     }
-    g_records = store;
-    if (!(s = (State*)allocate(sizeof(State))))
+    if (!(s = (State*)allocate(store, sizeof(State))))
     {
-        g_records = NULL;
         if (owns_store)
             wm_store_free(store);
-        return E_MEMORY;
+        return wm_fail_in(engine, WM_ENOMEM, WM_REASON_OUT_OF_MEMORY);
     }
     s->options = options;
     s->store = store;
     s->owns_store = owns_store;
     *out = s;
     result = build(s, program);
-    g_records = NULL;
     /* The options need not outlive the call. */
     s->options = NULL;
     return result;

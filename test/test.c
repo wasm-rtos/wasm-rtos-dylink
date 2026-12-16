@@ -10,6 +10,9 @@
 #include "os_internal.h"
 #include "os_kernel.h" /* white-box: what the kernel's parts attach */
 #include "wasm-rtos/fs.h"
+#if WM_STORE_BYTES
+#include "wm_internal.h" /* white-box: a second engine, and the modules an instance links */
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -60,6 +63,11 @@ static void* counted(void* pointer, size_t size)
     g_live += size;
     return moved + 2;
 }
+
+#if WM_STORE_BYTES
+/* A second engine's memory, counted with the default engine's (wm_engine_new, decision 67 of the interpreter). */
+static const WmAllocatorPart g_counted_other = {&wm_allocator, counted};
+#endif
 
 /* What the library's parsed module takes. */
 static size_t module_bytes(void)
@@ -159,6 +167,48 @@ static uint32_t call(WmRuntime* runtime, WmInstance* instance, const char* name,
     *ok = f && wm_call(runtime, f, &argument, &value) == 0;
     return value;
 }
+
+#if WM_STORE_BYTES
+typedef struct NestedLoad
+{
+    WmModule* program;
+    WmStore* store;
+    unsigned builds;
+} NestedLoad;
+
+static int find_nested(void* context, WmStore* store, const char* name, WmModule** out)
+{
+    NestedLoad* nested = context;
+    DylinkOptions options = {.find = find, .store = nested->store, .stack_size = 16u * 1024u};
+    Dylink* process = NULL;
+    int result = dylink_build(&process, nested->program, &options);
+    dylink_free(process);
+    ++nested->builds;
+    return result ? result : find(NULL, store, name, out);
+}
+
+static void nested_loads(WmModule* module)
+{
+    WmStore* reference = wm_store_new(NULL);
+    WmStore* outside = wm_store_new(NULL);
+    WmStore* inside = wm_store_new(NULL);
+    NestedLoad nested = {module, inside, 0};
+    DylinkOptions options = {.find = find, .store = reference, .stack_size = 16u * 1024u};
+    Dylink *plain = NULL, *outer = NULL;
+    int ready = reference && outside && inside && !dylink_build(&plain, module, &options);
+    options.context = &nested;
+    options.find = find_nested;
+    options.store = outside;
+    check(ready && !dylink_build(&outer, module, &options) && nested.builds &&
+          wm_store_bytes(outside) == wm_store_bytes(reference),
+          "a nested linker build leaves subsequent records charged to the original process");
+    dylink_free(outer);
+    dylink_free(plain);
+    wm_store_free(inside);
+    wm_store_free(outside);
+    wm_store_free(reference);
+}
+#endif
 
 /* dylink.c alone, on the interpreter. */
 static void alone(const Binary* app)
@@ -373,10 +423,22 @@ static TestFile* fs_file(const char* path)
     return NULL;
 }
 
+/* Called once when dep.so is looked at, inside a build's search: a build nested in it (decision 9). */
+static void (*g_dep_stat_hook)(void);
+/* dep.so not there while set. */
+static int g_hide_dep;
+
 static int fs_stat(void* context, const char* path, OsFsStat* out)
 {
-    TestFile* file = fs_file(path);
+    TestFile* file;
     (void)context;
+    if (strcmp(path, "lib/dep.so") == 0 && g_dep_stat_hook)
+    {
+        void (*hook)(void) = g_dep_stat_hook;
+        g_dep_stat_hook = NULL;
+        hook();
+    }
+    file = g_hide_dep && strcmp(path, "lib/dep.so") == 0 ? NULL : fs_file(path);
     out->type = file ? OS_FS_TYPE_FILE : OS_FS_TYPE_DIRECTORY;
     out->size = file ? file->size : 0U;
     return file || path[0] == '\0' || strcmp(path, "lib") == 0 ? 0 : -WM_ENOTFOUND;
@@ -443,6 +505,10 @@ static void directory(const Binary* app)
     g_fs.files[0] = (TestFile){"lib/library.so", g_library.bytes, g_library.size, 0U};
     g_fs.files[1] = (TestFile){"rary.so", g_library.bytes, g_library.size, 0U};
     with_card();
+    /* Before any directory (decision 10): the files' code is not set, a library only by bytes, no file opened. */
+    check(task_of(app, "app_counter", "no-directory") == NULL && wm_last_reason() == DYLINK_REASON_DEPENDENCY_MISSING &&
+              g_fs.files[0].opens == 0U,
+          "no directory set: a library not added by bytes is missing, the card's file is never opened");
     check(os_dylink_set_directory("") == -WM_EINVAL &&
               os_dylink_set_directory("sd/lib") == -WM_EINVAL &&
               os_dylink_set_directory("/sd/lib") == 0 && g_fs.files[0].opens == 0U,
@@ -530,6 +596,169 @@ static void directory(const Binary* app)
     free(renamed);
 }
 
+/* A process of the loader built directly in store, NULL when it fails. */
+static void* build_in(WmStore* store, WmModule* program)
+{
+    void* process = NULL;
+    WmInstance* instance = NULL;
+    if (store && program &&
+        os_dylink_loader.build(NULL, store, program, NULL, NULL, NULL, NULL, &process, &instance) == 0 && instance)
+        return process;
+    if (process)
+        os_dylink_loader.free(process);
+    return NULL;
+}
+
+/* A process and its store, gone. */
+static void drop(void** process, WmStore** store)
+{
+    if (*process)
+        os_dylink_loader.free(*process);
+    wm_store_free(*store);
+    *process = NULL;
+    *store = NULL;
+}
+
+#if WM_STORE_BYTES
+/* ---- Two engines (decision 8): a library's module in each, one image of a file for both ---- */
+
+/* The library a process's program is linked with: the module of the instance its imports come from. */
+static WmModule* library_of(void* process)
+{
+    WmInstance* main = process ? dylink_instance((Dylink*)process) : NULL;
+    for (uint32_t i = 0; main && i < main->module->func_imports; ++i)
+        if (main->funcs[i] && main->funcs[i]->instance && main->funcs[i]->instance != main)
+            return main->funcs[i]->instance->module;
+    return NULL;
+}
+
+/* The program's library.so from the card: one image of each contents, a module of it in each engine. */
+static void engines_files(const Binary* app)
+{
+    static const uint8_t custom[5] = {0x00, 0x03, 0x01, 'x', 0x00};
+    WmEngine* other = wm_engine_new();
+    WmModule* program = NULL;
+    WmModule* other_program = NULL;
+    WmModule *lib_default, *lib_other, *lib_new = NULL;
+    WmStore *sd1 = wm_store_new(NULL), *sd2 = wm_store_new(NULL), *sd3 = wm_store_new(NULL);
+    WmStore *so1 = wm_store_new_in(other, NULL), *so2 = wm_store_new_in(other, NULL);
+    WmStore *so3 = wm_store_new_in(other, NULL), *so4 = wm_store_new_in(other, NULL);
+    WmInstance* foreign = NULL;
+    void *pd1, *po1, *po2, *pd3 = NULL, *po3 = NULL, *po4 = NULL, *missing = NULL;
+    uint8_t* changed = (uint8_t*)malloc(g_library.size + sizeof(custom));
+    uint32_t reads;
+    int ok = 0;
+
+    memset(&g_fs, 0, sizeof(g_fs));
+    g_fs.files[0] = (TestFile){"lib/library.so", g_library.bytes, g_library.size, 0U};
+    with_card();
+    os_dylink_set_directory("/sd/lib");
+    check(!wm_module_load(&program, NULL, app->bytes, app->size) &&
+              !wm_module_load_in(other, &other_program, app->bytes, app->size),
+          "two engines: the program shared in each");
+    reads = g_fs.whole_reads;
+    pd1 = build_in(sd1, program);
+    po1 = build_in(so1, other_program);
+    po2 = build_in(so2, other_program);
+    lib_default = library_of(pd1);
+    lib_other = library_of(po1);
+    check(pd1 && po1 && po2 && g_fs.whole_reads == reads + 1U,
+          "a process of each engine linked with the card's library: its file read once, one image");
+    check(lib_default && lib_other && lib_default != lib_other && library_of(po2) == lib_other &&
+              wm_module_engine(lib_default) == wm_store_engine(NULL) && wm_module_engine(lib_other) == other,
+          "each engine has a module of its own, two stores of one engine share theirs");
+    check(lib_other && wm_instance_new(&foreign, sd2, lib_other, NULL, NULL, NULL) != 0 && foreign == NULL,
+          "a store of the default engine refuses the other engine's library module");
+    {
+        WmRuntime* runtime = wm_runtime_new(so1, 64u * 1024u, 1024u);
+        check(po1 && runtime && dylink_start((Dylink*)po1, runtime) == 0 && call(runtime, dylink_instance((Dylink*)po1),
+                                                                       "app_counter", 0, &ok) == 2 && ok,
+              "the other engine's process runs with its library");
+    }
+
+    /* Freed in any order: the image stays while a module of either engine reads it. */
+    drop(&pd1, &sd1);
+    pd3 = build_in(sd3, program);
+    check(pd3 && library_of(pd3) != lib_other && g_fs.whole_reads == reads + 1U,
+          "the default engine's module went with its process; a new one reads the image the other engine keeps");
+
+    /* The file replaced: new processes read the new contents, running ones keep the old image. */
+    if (changed)
+    {
+        memcpy(changed, g_library.bytes, g_library.size);
+        memcpy(changed + g_library.size, custom, sizeof(custom));
+        g_fs.files[0].bytes = changed;
+        g_fs.files[0].size = g_library.size + (uint32_t)sizeof(custom);
+    }
+    po3 = build_in(so3, other_program);
+    lib_new = library_of(po3);
+    check(changed && po3 && lib_new && lib_other && lib_new != lib_other && g_fs.whole_reads == reads + 2U &&
+              library_of(po1) == lib_other && wm_module_instance_count(lib_other) == 2,
+          "the file replaced: a new process gets a module of the new image, the running ones keep theirs");
+    g_fs.files[0].bytes = g_library.bytes;
+    g_fs.files[0].size = g_library.size;
+    check(wm_engine_free(other) == -WM_EBUSY && wm_last_reason_in(other) == WM_REASON_ENGINE_IN_USE,
+          "the other engine is not freed while its processes and the loader's modules of it live");
+    drop(&po1, &so1);
+    drop(&po2, &so2);
+    drop(&po3, &so3);
+    po4 = build_in(so4, other_program);
+    check(po4 && g_fs.whole_reads == reads + 2U,
+          "the old contents again: their image is still open, read by the default engine's module");
+    drop(&po4, &so4);
+    drop(&pd3, &sd3);
+    so4 = wm_store_new_in(other, NULL);
+    po4 = build_in(so4, other_program);
+    check(po4 && g_fs.whole_reads == reads + 3U, "the last module of an image gone, the image closed: read again");
+    drop(&po4, &so4);
+
+    /* A library not there: the search's reason is the searching engine's. */
+    (void)wm_fail(WM_EINVAL, WM_REASON_PART_STAYS);
+    os_dylink_set_directory("/sd/none");
+    so4 = wm_store_new_in(other, NULL);
+    missing = build_in(so4, other_program);
+    check(!missing && wm_last_reason_in(other) == DYLINK_REASON_DEPENDENCY_MISSING &&
+              wm_last_reason() == WM_REASON_PART_STAYS,
+          "a library missing for the other engine: the reason is there, the default engine's untouched");
+    drop(&missing, &so4);
+    os_dylink_set_directory(NULL);
+    wm_store_free(sd2);
+    wm_module_free(program);
+    wm_module_free(other_program);
+    check(wm_engine_free(other) == 0, "its processes gone, the loader keeps nothing of it: the engine is freed");
+    os_shutdown();
+    free(changed);
+}
+
+/* After kernel(): library.so by bytes, a module of it in each engine, kept while a process of that engine uses it. */
+static void engines_bytes(const Binary* app)
+{
+    WmEngine* other = wm_engine_new();
+    WmModule* program = NULL;
+    WmModule* other_program = NULL;
+    WmStore *sd = wm_store_new(NULL), *so1 = wm_store_new_in(other, NULL), *so2 = wm_store_new_in(other, NULL);
+    void *pd, *po1, *po2;
+    WmModule* lib;
+    check(!wm_module_load(&program, NULL, app->bytes, app->size) &&
+              !wm_module_load_in(other, &other_program, app->bytes, app->size),
+          "by bytes: the program shared in each engine");
+    pd = build_in(sd, program);
+    po1 = build_in(so1, other_program);
+    po2 = build_in(so2, other_program);
+    lib = library_of(po1);
+    check(pd && po1 && po2 && lib && library_of(po2) == lib && library_of(pd) != lib &&
+              wm_module_engine(lib) == other && wm_module_engine(library_of(pd)) == wm_store_engine(NULL),
+          "a library added by bytes: a module in each engine, shared by that engine's processes");
+    drop(&po1, &so1);
+    check(po2 && lib && wm_module_instance_count(lib) == 1, "the other engine's module stays with its second process");
+    drop(&po2, &so2);
+    drop(&pd, &sd);
+    wm_module_free(program);
+    wm_module_free(other_program);
+    check(wm_engine_free(other) == 0, "an engine made where another was freed: its library modules went with it");
+}
+#endif
+
 /* After kernel(): library.so is added by bytes, and taken before the directory's file. */
 static void bytes_first(const Binary* app)
 {
@@ -553,8 +782,10 @@ static void kernel(const Binary* app)
     check(os_init(g_dylink, WM_COUNT(g_dylink)) == 0, "the kernel, and the loader joins it");
     os_processes_add();
     check(os_dylink_add_library("library.so", g_library.bytes, g_library.size) == 0 &&
-              os_dylink_add_library("library.so", g_library.bytes, g_library.size) == -WM_EINVAL,
-          "a library by its name; the same name again is refused");
+              os_dylink_add_library("library.so", g_library.bytes, g_library.size) == 0 &&
+              os_dylink_add_library("library.so", g_library.bytes, g_library.size - 1U) == -WM_EINUSE &&
+              os_dylink_add_library("", g_library.bytes, g_library.size) == -WM_EINVAL,
+          "a library by its name; the same again is the one kept, the name for other bytes refused");
     g_second_by_bytes = shared_module(app, "added by bytes");
 
     first = task_of(app, "app_counter", "linked-a");
@@ -855,6 +1086,52 @@ static int predecodes(void)
     return yes;
 }
 
+/*
+ * The host's settings of the loader as parts: a kernel started again with
+ * the same list keeps its library, the name for other bytes and a library
+ * of nothing are refused with their own reasons; another engine refuses
+ * them all, and a loader before os_init is refused without starting one.
+ */
+static void host_parts(const Binary* app)
+{
+    const OsDylinkLibrary library = {&os_dylink_library, "library.so", g_library.bytes, g_library.size};
+    const OsDylinkLibrary other = {&os_dylink_library, "library.so", g_library.bytes, g_library.size - 1U};
+    const OsDylinkLibrary empty = {&os_dylink_library, "", g_library.bytes, g_library.size};
+    const OsDylinkDirectory card = {&os_dylink_directory, "/card/lib"};
+    const DylinkProviders none = {&dylink_providers, NULL, 0U};
+    const WmPart* const parts[] = {&os_all_objects, &os_dylink_loader.part, &library.part};
+
+    check(os_init(parts, WM_COUNT(parts)) == 0 && run_to_end(task_of(app, "app_counter", "restart-a")) == 2U,
+          "a kernel with its library listed");
+    os_shutdown();
+    check(os_init(parts, WM_COUNT(parts)) == 0 && run_to_end(task_of(app, "app_counter", "restart-b")) == 2U,
+          "started again with the same list: the library kept is the one listed");
+    check(wm_part_attach(&other.part) == -WM_EINVAL && wm_last_reason() == DYLINK_REASON_LIBRARY_TWICE &&
+              wm_part_failed() == &other.part,
+          "the name for other bytes refused, as a name given twice");
+    check(wm_part_attach(&empty.part) == -WM_EINVAL && wm_last_reason() == DYLINK_REASON_LIBRARY_EMPTY,
+          "a library of no name refused as one");
+#if WM_STORE_BYTES
+    {
+        WmEngine* engine = wm_engine_new();
+        check(engine && wm_part_attach_in(engine, &card.part) == -WM_EUNSUPPORTED &&
+                  wm_last_reason_in(engine) == WM_REASON_PART_DEFAULT_ENGINE_ONLY &&
+                  wm_part_failed_in(engine) == &card.part && wm_part_attach_in(engine, &library.part) == -WM_EUNSUPPORTED &&
+                  wm_part_attach_in(engine, &os_dylink_loader.part) == -WM_EUNSUPPORTED &&
+                  wm_part_attach_in(engine, &none.part) == -WM_EUNSUPPORTED &&
+                  wm_last_reason_in(engine) == WM_REASON_PART_DEFAULT_ENGINE_ONLY && wm_last_reason() != WM_REASON_PART_DEFAULT_ENGINE_ONLY,
+              "another engine refuses the loader and its settings: the host's, for every engine");
+        check(engine && wm_engine_free(engine) == 0, "and is freed with none of them");
+    }
+#else
+    (void)card, (void)none;
+#endif
+    os_shutdown();
+    check(wm_part_attach(&os_dylink_loader.part) == -WM_EINVAL && wm_last_reason() == OS_REASON_NOT_STARTED &&
+              !g_os.initialized,
+          "a loader before os_init refused, the kernel not started from inside its attach");
+}
+
 static void code_images(const Binary* app)
 {
     OsCodeStore store = {&os_code_store, 0U, NULL, (const uint8_t*)g_code, sizeof(g_code), 0U, NULL, code_write};
@@ -1013,6 +1290,226 @@ static void libraries_of_c(void)
 static const WmAllocatorPart g_counted = {&wm_allocator, counted};
 static const WmPart* const g_engine[] = {&g_counted.part, &wm_fast};
 
+/* ---- Builds that fail before an instance (decision 9): what they found goes, the cache stays clean ---- */
+
+static WmModule* g_nested_chain;
+static int g_nested_ok;
+/* What the nested build does: fail (dep.so hidden) or link and be freed at once. */
+static int g_nested_fails;
+
+static void nested_build(void)
+{
+    WmStore* store = wm_store_new(NULL);
+    void* process;
+    g_hide_dep = g_nested_fails;
+    process = build_in(store, g_nested_chain);
+    g_hide_dep = 0;
+    g_nested_ok = g_nested_fails ? process == NULL : process != NULL;
+    drop(&process, &store);
+}
+
+/* program_chain needs mid.so, which needs dep.so: with dep.so missing, mid.so is found and nothing is made. */
+static void failed_builds(void)
+{
+    static const uint8_t custom[5] = {0x00, 0x03, 0x01, 'x', 0x00};
+    uint8_t* versions[10] = {NULL};
+    WmModule* chain = NULL;
+    WmStore* store;
+    void* process;
+    size_t base;
+    uint32_t reads;
+    int all = 1;
+
+    memset(&g_fs, 0, sizeof(g_fs));
+    g_fs.files[0] = (TestFile){"lib/mid.so", g_mid.bytes, g_mid.size, 0U};
+    with_card();
+    os_dylink_set_directory("/sd/lib");
+    check(!wm_module_load(&chain, NULL, g_chain.bytes, g_chain.size), "a program whose library needs another");
+    /* Linked once first: what the program keeps once instantiated (its predecoded code) is not counted below. */
+    g_fs.files[1] = (TestFile){"lib/dep.so", g_dep.bytes, g_dep.size, 0U};
+    store = wm_store_new(NULL);
+    process = build_in(store, chain);
+    check(process != NULL, "with dep.so there, it links");
+    drop(&process, &store);
+    g_fs.files[1] = (TestFile){NULL, NULL, 0U, 0U};
+    wm_code_cache_trim(0U);
+    base = g_live;
+    reads = g_fs.whole_reads;
+
+    /* Files: each attempt a new version of mid.so; every image goes with its failed build. */
+    for (uint32_t i = 0; i < 10U; ++i)
+    {
+        if (!(versions[i] = (uint8_t*)malloc(g_mid.size + sizeof(custom))))
+            break;
+        memcpy(versions[i], g_mid.bytes, g_mid.size);
+        memcpy(versions[i] + g_mid.size, custom, sizeof(custom));
+        versions[i][g_mid.size + sizeof(custom) - 1U] = (uint8_t)i;
+        g_fs.files[0].bytes = versions[i];
+        g_fs.files[0].size = g_mid.size + (uint32_t)sizeof(custom);
+        store = wm_store_new(NULL);
+        process = build_in(store, chain);
+        all &= process == NULL && wm_last_reason() == DYLINK_REASON_DEPENDENCY_MISSING &&
+               g_fs.whole_reads == reads + i + 1U;
+        drop(&process, &store);
+        wm_code_cache_trim(0U);
+        all &= g_live == base;
+    }
+    check(all && versions[9], "ten builds failing after mid.so was found, each file new: all fail for dep.so, "
+                              "nothing left, no slot of the cache kept");
+    g_fs.files[0].bytes = g_mid.bytes;
+    g_fs.files[0].size = g_mid.size;
+    g_fs.files[1] = (TestFile){"lib/dep.so", g_dep.bytes, g_dep.size, 0U};
+    store = wm_store_new(NULL);
+    process = build_in(store, chain);
+    check(process != NULL, "dep.so there: the same build links");
+    drop(&process, &store);
+    wm_code_cache_trim(0U);
+    check(g_live == base, "freed, its libraries' modules and images went");
+
+    /* A build nested in another's search fails after finding the outer's mid.so: the outer still links it. */
+    g_nested_chain = chain;
+    g_nested_fails = 1;
+    g_dep_stat_hook = nested_build;
+    store = wm_store_new(NULL);
+    process = build_in(store, chain);
+    check(g_nested_ok && process != NULL && wm_module_instance_count(chain) == 1,
+          "a nested build that fails leaves the outer build the module it found");
+    drop(&process, &store);
+    /* ... and one that links and is freed before the outer has made an instance. */
+    g_nested_fails = 0;
+    g_dep_stat_hook = nested_build;
+    store = wm_store_new(NULL);
+    process = build_in(store, chain);
+    check(g_nested_ok && process != NULL, "a nested build freed before the outer links: the module waits for it");
+    {
+        WmRuntime* runtime = process ? wm_runtime_new(store, 64u * 1024u, 1024u) : NULL;
+        uint32_t value = 0;
+        check(runtime && dylink_start((Dylink*)process, runtime) == 0 &&
+                  wm_call(runtime, function(dylink_instance((Dylink*)process), "app_main"), NULL, &value) == 0,
+              "the outer process runs through both libraries");
+    }
+    drop(&process, &store);
+    wm_code_cache_trim(0U);
+    check(g_live == base, "nested builds leave nothing");
+
+    /* By bytes: mid.so added, dep.so not; then added, and the same build links. */
+    os_dylink_set_directory(NULL);
+    os_dylink_add_library("mid.so", g_mid.bytes, g_mid.size);
+    all = 1;
+    for (int i = 0; i < 3; ++i)
+    {
+        store = wm_store_new(NULL);
+        process = build_in(store, chain);
+        all &= process == NULL && wm_last_reason() == DYLINK_REASON_DEPENDENCY_MISSING;
+        drop(&process, &store);
+        wm_code_cache_trim(0U);
+        all &= g_live == base;
+    }
+    check(all, "by bytes: three builds failing for dep.so leave no module of mid.so");
+#if WM_STORE_BYTES
+    {
+        WmEngine* other = wm_engine_new();
+        WmModule* other_chain = NULL;
+        check(other && !wm_part_attach_in(other, &g_counted_other.part) &&
+                  !wm_module_load_in(other, &other_chain, g_chain.bytes, g_chain.size),
+              "the program in a second engine, its memory counted");
+        size_t other_base = g_live;
+        store = wm_store_new_in(other, NULL);
+        process = build_in(store, other_chain);
+        check(process == NULL && wm_last_reason_in(other) == DYLINK_REASON_DEPENDENCY_MISSING,
+              "the second engine's build fails there");
+        drop(&process, &store);
+        check(g_live == other_base, "nothing of the second engine is left in the cache");
+        wm_module_free(other_chain);
+        check(wm_engine_free(other) == 0, "the second engine is freed: the cache holds nothing of it");
+    }
+#endif
+    os_dylink_add_library("dep.so", g_dep.bytes, g_dep.size);
+    store = wm_store_new(NULL);
+    process = build_in(store, chain);
+    check(process != NULL, "dep.so added: the same build links");
+    drop(&process, &store);
+    wm_code_cache_trim(0U);
+    check(g_live == base, "freed, nothing left");
+    wm_module_free(chain);
+    os_shutdown();
+    for (uint32_t i = 0; i < 10U; ++i)
+        free(versions[i]);
+}
+
+#if WM_STORE_BYTES
+/* A finder that finds nothing: the missing library is dylink.c's own failure. */
+static unsigned g_finds;
+static int find_none(void* context, WmStore* store, const char* name, WmModule** out)
+{
+    (void)context, (void)store, (void)name;
+    ++g_finds;
+    *out = NULL;
+    return 0;
+}
+
+/* dylink_build in the program's engine (decision 9): its own store there, its failures there. */
+static void engine_builds(const Binary* app)
+{
+    WmEngine* other = wm_engine_new();
+    WmModule *program = NULL, *other_program = NULL;
+    Dylink* process = NULL;
+    DylinkOptions options = {NULL, find, NULL, NULL, 16u * 1024u, NULL, NULL, NULL};
+    WmStore* plain = wm_store_new(NULL);
+    size_t base;
+    int ok = 0;
+    check(other && !wm_part_attach_in(other, &g_counted_other.part) && !wm_module_load(&program, NULL, app->bytes, app->size) &&
+              !wm_module_load_in(other, &other_program, app->bytes, app->size),
+          "dylink_build: the program in each engine");
+    base = g_live;
+    check(!dylink_build(&process, other_program, &options) && dylink_instance(process) &&
+              wm_store_engine(dylink_instance(process)->owned.store) == other,
+          "without a store given, the process's own is made in its program's engine");
+    if (dylink_instance(process))
+    {
+        WmRuntime* runtime = wm_runtime_new(dylink_instance(process)->owned.store, 64u * 1024u, 1024u);
+        check(runtime && dylink_start(process, runtime) == 0 &&
+                  call(runtime, dylink_instance(process), "app_counter", 0, &ok) == 2 && ok,
+              "it runs in the second engine");
+    }
+    dylink_free(process);
+    process = NULL;
+    check(g_live == base, "freed with its store");
+
+    (void)wm_fail(WM_EINVAL, WM_REASON_PART_STAYS);
+    options.find = find_none;
+    check(dylink_build(&process, other_program, &options) == -WM_EUNLINKABLE &&
+              wm_last_reason_in(other) == DYLINK_REASON_DEPENDENCY_MISSING && wm_last_reason() == WM_REASON_PART_STAYS,
+          "a library missing for the second engine's process: the reason there, the default engine's kept");
+    dylink_free(process);
+    process = NULL;
+    check(dylink_build(&process, program, &options) == -WM_EUNLINKABLE &&
+              wm_last_reason() == DYLINK_REASON_DEPENDENCY_MISSING &&
+              wm_last_reason_in(other) == DYLINK_REASON_DEPENDENCY_MISSING,
+          "the same in the default engine: wm_last_reason() as before");
+    dylink_free(process);
+    process = NULL;
+
+    (void)wm_fail(WM_EINVAL, WM_REASON_PART_STAYS);
+    g_finds = 0;
+    options.store = plain;
+    check(dylink_build(&process, other_program, &options) == -WM_EUNSUPPORTED && !process && g_finds == 0 &&
+              wm_last_reason() == DYLINK_REASON_STORE_OF_OTHER_ENGINE &&
+              wm_last_reason_in(other) == DYLINK_REASON_DEPENDENCY_MISSING,
+          "a store of another engine refused before any search, its reason in the store's engine");
+    options.store = NULL;
+    {
+        void* loaded = build_in(plain, other_program);
+        check(!loaded && g_live == base, "through the kernel's loader too: nothing found, nothing cached");
+    }
+    check(g_live == base, "nothing of either engine left");
+    wm_store_free(plain);
+    wm_module_free(program);
+    wm_module_free(other_program);
+    check(wm_engine_free(other) == 0, "the second engine freed");
+}
+#endif
+
 int main(void)
 {
     Binary app;
@@ -1030,15 +1527,26 @@ int main(void)
     }
     alone(&app);
     directory(&app);
+#if WM_STORE_BYTES
+    engines_files(&app);
+#endif
     /* Before kernel() adds library.so by bytes: the search's last place is then the library directory. */
     paths();
     kernel(&app);
+    host_parts(&app);
+#if WM_STORE_BYTES
+    engines_bytes(&app);
+#endif
     bytes_first(&app);
     code_images(&app);
     providers();
     /* program_libc.wasm is built only where the WASI SDK is. */
     (void)load("test/program_libc.wasm", &g_libc_app);
     libraries_of_c();
+    failed_builds();
+#if WM_STORE_BYTES
+    engine_builds(&app);
+#endif
     check(g_second_by_bytes > 0U && g_second_mapped == g_second_by_bytes && g_second_read == g_second_by_bytes,
           "a second task costs the same with its library by bytes or from a file: neither parses it again");
     free(app.bytes);

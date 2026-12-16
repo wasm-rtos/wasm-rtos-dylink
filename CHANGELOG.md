@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+- **The loader's settings are the default engine's**: `os_dylink_library`,
+  `os_dylink_directory`, `dylink_import_paths` and `dylink_providers` are
+  marked `default_engine` (wasm-rtos-vm decision 67); another engine
+  refuses them. A library listed again with the same name, bytes and
+  size is the one kept, so a kernel started again with its list starts;
+  the name for other bytes fails with `LIBRARY_TWICE`, one library too
+  many with `TOO_MANY_LIBRARIES`, no name or bytes with `LIBRARY_EMPTY`.
+
+- **The files' code is linked only with a directory** (decision 10):
+  closing images and settling the file cache go through the finder that
+  `os_dylink_set_directory` sets; a system without a directory links no
+  file system (2,408 bytes of RAM on a Black Pill board check).
+
+- **The test makes its second engines with `wm_engine_new`** and frees
+  them once their processes are gone; an engine with a process linked
+  is refused (wasm-rtos-vm decision 67).
+
+- **A failed build leaves nothing in the loader's cache** (decision 9):
+  what a build found is held for it until it ends, and goes then unless a
+  process or a build still in progress links it. `dylink_build` without a
+  store makes one in the program's engine, refuses a store of another
+  engine before looking for libraries, and keeps its reasons in the
+  engine of the process's store.
+
+- **A library's module in each engine** (decision 8): processes of an
+  engine share one module of a library, loaded with `wm_module_load_in`
+  in the engine of their store; one image of a file's contents serves
+  every engine and closes with the last module that reads it. The search
+  keeps its reasons in the searching engine.
+
+- **Linker records follow the process store during nested builds**
+  (decision 7). The kernel loader keeps its library registry together.
+
 - **Parts' kinds have `first`** (wasm-rtos-vm decision 38): every kind sets
   it, 0; the engine attaches allocators first wherever they are listed.
 
