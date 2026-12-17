@@ -131,19 +131,26 @@ static int state_get(void* context, void* data, uint32_t size)
 #define SLOTS 128
 static uint8_t g_slots[SLOTS][4096];
 
-static int slot_write(void* context, uint32_t slot, const void* frame)
+static int64_t slot_write(const WmObject* self, uint32_t method, const uint32_t* args)
 {
-    (void)context;
+    uint32_t slot = args[0];
+    const void* frame = wm_args_pointer(args + 1);
+    (void)self, (void)method;
     memcpy(g_slots[slot], frame, sizeof(g_slots[slot]));
     return 0;
 }
 
-static int slot_read(void* context, uint32_t slot, void* frame)
+static int64_t slot_read(const WmObject* self, uint32_t method, const uint32_t* args)
 {
-    (void)context;
+    uint32_t slot = args[0];
+    void* frame = wm_args_pointer(args + 1);
+    (void)self, (void)method;
     memcpy(frame, g_slots[slot], sizeof(g_slots[slot]));
     return 0;
 }
+
+static const WmMethodCall slot_calls[] = {slot_write, slot_read, NULL, NULL, NULL, NULL};
+static const WmObject slot_io = {&os_page_io, slot_calls};
 
 /* A finder that keeps nothing: each process's library is loaded in its store and goes with it. */
 static int find(void* context, WmStore* store, const char* name, WmModule** out)
@@ -494,7 +501,7 @@ static void with_card(void)
 /* Decision 1: libraries from a directory of the file system. */
 static void directory(const Binary* app)
 {
-    static const OsPageStore store = {&os_page_store, 0U, NULL, SLOTS, 8U, slot_write, slot_read, NULL, NULL, NULL, NULL, NULL};
+    static const OsPageStore store = {&os_page_store, 0U, &slot_io, SLOTS, 8U, NULL};
     OsTaskHandle a, b, swapped, patched = NULL;
     uint32_t before;
     uint8_t* changed = (uint8_t*)malloc(g_library.size + 5U);
@@ -878,7 +885,7 @@ static void kernel(const Binary* app)
 
     /* Swap: a linked task in the middle of the library's work leaves RAM whole, its frames to the store, and comes back. */
     {
-        static const OsPageStore store = {&os_page_store, 0U, NULL, SLOTS, 8U, slot_write, slot_read, NULL, NULL, NULL, NULL, NULL};
+        static const OsPageStore store = {&os_page_store, 0U, &slot_io, SLOTS, 8U, NULL};
         OsPageStats stats;
         OsTaskHandle fresh, swapped;
         uint32_t whole, result;
@@ -1030,7 +1037,7 @@ static void paths(void)
           "paths: a program given as bytes has no $ORIGIN: found by the name");
     {
         /* Back from swap the task is built again with its path: the same file. */
-        static const OsPageStore store = {&os_page_store, 0U, NULL, SLOTS, 8U, slot_write, slot_read, NULL, NULL, NULL, NULL, NULL};
+        static const OsPageStore store = {&os_page_store, 0U, &slot_io, SLOTS, 8U, NULL};
         beside->name = "apps/game/lib/library.so";
         check(os_page_store_set(&store) == 0 &&
                   os_task_spawn_path(&task, "/sd/apps/game/game.wasm", NULL, 0, 0, 0) == 0 &&
