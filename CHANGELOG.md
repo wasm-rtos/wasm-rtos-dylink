@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Kinds' initializers are designated** (`.name =`, `.attach =`), so a
+  field the engine adds to `WmPartKind` at the end (its methods,
+  wasm-rtos-vm decision 68) needs no change here.
+
 - **The loader's settings are the default engine's**: `os_dylink_library`,
   `os_dylink_directory`, `dylink_import_paths` and `dylink_providers` are
   marked `default_engine` (wasm-rtos-vm decision 67); another engine
