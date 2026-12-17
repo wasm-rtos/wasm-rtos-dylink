@@ -360,6 +360,6 @@ static int dl_directory_attach(WmEngine* engine, const WmPart* part)
                : wm_fail_in(engine, DYLINK_CODE_OF_DIRECTORY_PATH, DYLINK_REASON_DIRECTORY_PATH);
 }
 
-const WmPartKind os_dylink_library = {"dylink library", dl_library_attach, NULL, 0, 1};
-const WmPartKind os_dylink_directory = {"dylink directory", dl_directory_attach, NULL, 0, 1};
+const WmPartKind os_dylink_library = {.name = "dylink library", .attach = dl_library_attach, .default_engine = 1};
+const WmPartKind os_dylink_directory = {.name = "dylink directory", .attach = dl_directory_attach, .default_engine = 1};
 
