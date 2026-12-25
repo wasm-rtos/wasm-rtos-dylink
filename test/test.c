@@ -18,6 +18,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* The loop the programs run in: tools/check.sh builds the test with each. */
+#ifndef LOOP
+#define LOOP wm_loop_tape
+#endif
+
 /* The kernel as the tests need it: its objects, and the dylink.0 loader. */
 static const WmPart* const g_kernel[] = {&os_all_objects};
 static const WmPart* const g_dylink[] = {&os_all_objects, &os_dylink_loader.part};
@@ -381,11 +386,10 @@ static size_t shared_module(const Binary* app, const char* what)
     /* The kernel's own lasting things (host functions) made once, before anything is measured. */
     if ((warm = task_of(app, "app_counter", "warm")) != NULL)
         os_task_delete(warm);
-    wm_code_cache_trim(0U);
     base = g_live;
     first = task_cost(app, "first", &a);
     second = task_cost(app, "second", &b);
-    snprintf(line, sizeof(line), "%s: the second task takes the first's module (%zu and %zu bytes; the module %zu, more once predecoded)",
+    snprintf(line, sizeof(line), "%s: the second task takes the first's module (%zu and %zu bytes; the module %zu)",
              what, first, second, library);
     check(a && b && library > 0U && first >= second + library, line);
     if (a)
@@ -394,7 +398,6 @@ static size_t shared_module(const Binary* app, const char* what)
           "the first freed, the module stays with the second, which runs to its end");
     if (b)
         os_task_delete(b);
-    wm_code_cache_trim(0U);
     check(g_live == base, "the last freed, the module goes");
     again = task_cost(app, "again", &c);
     check(c && again == first, "the next task parses it again");
@@ -644,6 +647,7 @@ static void engines_files(const Binary* app)
 {
     static const uint8_t custom[5] = {0x00, 0x03, 0x01, 'x', 0x00};
     WmEngine* other = wm_engine_new();
+    (void)(other && wm_part_attach_in(other, &LOOP)); /* each engine has a loop of its own */
     WmModule* program = NULL;
     WmModule* other_program = NULL;
     WmModule *lib_default, *lib_other, *lib_new = NULL;
@@ -741,6 +745,7 @@ static void engines_files(const Binary* app)
 static void engines_bytes(const Binary* app)
 {
     WmEngine* other = wm_engine_new();
+    (void)(other && wm_part_attach_in(other, &LOOP)); /* each engine has a loop of its own */
     WmModule* program = NULL;
     WmModule* other_program = NULL;
     WmStore *sd = wm_store_new(NULL), *so1 = wm_store_new_in(other, NULL), *so2 = wm_store_new_in(other, NULL);
@@ -1064,35 +1069,6 @@ static void paths(void)
     os_shutdown();
 }
 
-/* A RAM code store: a library's module gets its image as a program's does (wasm-rtos-vm decision 31). */
-static uint32_t g_code[64U * 1024U / 4U];
-
-static int code_write(void* context, uint32_t offset, const void* data, uint32_t size)
-{
-    (void)context;
-    memcpy((uint8_t*)g_code + offset, data, size);
-    return 0;
-}
-
-/* Whether this interpreter predecodes, so has records to image: not where UBSan makes it too large. */
-static int predecodes(void)
-{
-    /* (module (func)) */
-    static const uint8_t lone[] = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
-                                   0x03, 0x02, 0x01, 0x00, 0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b};
-    WmStore* store = wm_store_new(NULL);
-    WmRuntime* runtime = wm_runtime_new(store, 4096U, 16U);
-    WmModule* module = NULL;
-    WmInstance* instance = NULL;
-    int yes = !wm_module_load(&module, NULL, lone, sizeof(lone)) &&
-              !wm_instance_new(&instance, store, module, runtime, NULL, NULL) && !wm_module_predecoded(module);
-    wm_instance_free(instance);
-    wm_module_free(module);
-    wm_runtime_free(runtime);
-    wm_store_free(store);
-    return yes;
-}
-
 /*
  * The host's settings of the loader as parts: a kernel started again with
  * the same list keeps its library, the name for other bytes and a library
@@ -1137,34 +1113,6 @@ static void host_parts(const Binary* app)
     check(wm_part_attach(&os_dylink_loader.part) == -WM_EINVAL && wm_last_reason() == OS_REASON_NOT_STARTED &&
               !g_os.initialized,
           "a loader before os_init refused, the kernel not started from inside its attach");
-}
-
-static void code_images(const Binary* app)
-{
-    OsCodeStore store = {&os_code_store, 0U, NULL, (const uint8_t*)g_code, sizeof(g_code), 0U, NULL, code_write};
-    OsCodeStoreStats stats = {0};
-    OsTaskHandle task;
-    if (!predecodes())
-    {
-        printf("SKIP code images: the interpreter runs in place (as with UBSan)\n");
-        return;
-    }
-    memset(g_code, 0, sizeof(g_code));
-    /* library.so stays added by bytes from before: the loader's libraries outlive os_shutdown. */
-    check(os_init(g_dylink, WM_COUNT(g_dylink)) == 0 && os_code_store_add(&store, 1U) == 0,
-          "code images: the kernel, the loader and a store");
-    /* Written while the task is there: its modules go with its end. */
-    task = task_of(app, "app_counter", "imaged");
-    check(task && os_schedule() == 0 && os_task_get_state(task) != OS_TASK_DEAD, "code images: a linked task runs");
-    for (int i = 0; i < 4 && os_code_store_write_pending() == 0; ++i)
-        ;
-    check(os_code_store_get_stats(&store, &stats) == 0 && stats.images == 2U && stats.mapped == 2U,
-          "code images: the program's and the library's are written and mapped");
-    check(run_to_end(task) == 2U, "code images: it goes on from them to its end");
-    check(run_to_end(task_of(app, "app_counter", "mapped")) == 2U && os_code_store_get_stats(&store, &stats) == 0 &&
-              stats.images == 2U && stats.mapped == 4U && os_code_store_write_pending() == -WM_EEMPTY,
-          "code images: a later task maps both, nothing more to write");
-    os_shutdown();
 }
 
 /* Decision 5: a library gives what programs import from a module. */
@@ -1295,7 +1243,7 @@ static void libraries_of_c(void)
 
 /* The counting allocator first, before anything is made; the fast loop stays for every test. */
 static const WmAllocatorPart g_counted = {&wm_allocator, counted};
-static const WmPart* const g_engine[] = {&g_counted.part, &wm_fast};
+static const WmPart* const g_engine[] = {&g_counted.part, &LOOP};
 
 /* ---- Builds that fail before an instance (decision 9): what they found goes, the cache stays clean ---- */
 
@@ -1332,14 +1280,13 @@ static void failed_builds(void)
     with_card();
     os_dylink_set_directory("/sd/lib");
     check(!wm_module_load(&chain, NULL, g_chain.bytes, g_chain.size), "a program whose library needs another");
-    /* Linked once first: what the program keeps once instantiated (its predecoded code) is not counted below. */
+    /* Linked once first: what the program keeps once instantiated is not counted below. */
     g_fs.files[1] = (TestFile){"lib/dep.so", g_dep.bytes, g_dep.size, 0U};
     store = wm_store_new(NULL);
     process = build_in(store, chain);
     check(process != NULL, "with dep.so there, it links");
     drop(&process, &store);
     g_fs.files[1] = (TestFile){NULL, NULL, 0U, 0U};
-    wm_code_cache_trim(0U);
     base = g_live;
     reads = g_fs.whole_reads;
 
@@ -1358,8 +1305,7 @@ static void failed_builds(void)
         all &= process == NULL && wm_last_reason() == DYLINK_REASON_DEPENDENCY_MISSING &&
                g_fs.whole_reads == reads + i + 1U;
         drop(&process, &store);
-        wm_code_cache_trim(0U);
-        all &= g_live == base;
+            all &= g_live == base;
     }
     check(all && versions[9], "ten builds failing after mid.so was found, each file new: all fail for dep.so, "
                               "nothing left, no slot of the cache kept");
@@ -1370,7 +1316,6 @@ static void failed_builds(void)
     process = build_in(store, chain);
     check(process != NULL, "dep.so there: the same build links");
     drop(&process, &store);
-    wm_code_cache_trim(0U);
     check(g_live == base, "freed, its libraries' modules and images went");
 
     /* A build nested in another's search fails after finding the outer's mid.so: the outer still links it. */
@@ -1396,7 +1341,6 @@ static void failed_builds(void)
               "the outer process runs through both libraries");
     }
     drop(&process, &store);
-    wm_code_cache_trim(0U);
     check(g_live == base, "nested builds leave nothing");
 
     /* By bytes: mid.so added, dep.so not; then added, and the same build links. */
@@ -1409,15 +1353,15 @@ static void failed_builds(void)
         process = build_in(store, chain);
         all &= process == NULL && wm_last_reason() == DYLINK_REASON_DEPENDENCY_MISSING;
         drop(&process, &store);
-        wm_code_cache_trim(0U);
-        all &= g_live == base;
+            all &= g_live == base;
     }
     check(all, "by bytes: three builds failing for dep.so leave no module of mid.so");
 #if WM_STORE_BYTES
     {
         WmEngine* other = wm_engine_new();
+
         WmModule* other_chain = NULL;
-        check(other && !wm_part_attach_in(other, &g_counted_other.part) &&
+        check(other && !wm_part_attach_in(other, &g_counted_other.part) && !wm_part_attach_in(other, &LOOP) &&
                   !wm_module_load_in(other, &other_chain, g_chain.bytes, g_chain.size),
               "the program in a second engine, its memory counted");
         size_t other_base = g_live;
@@ -1436,7 +1380,6 @@ static void failed_builds(void)
     process = build_in(store, chain);
     check(process != NULL, "dep.so added: the same build links");
     drop(&process, &store);
-    wm_code_cache_trim(0U);
     check(g_live == base, "freed, nothing left");
     wm_module_free(chain);
     os_shutdown();
@@ -1459,13 +1402,14 @@ static int find_none(void* context, WmStore* store, const char* name, WmModule**
 static void engine_builds(const Binary* app)
 {
     WmEngine* other = wm_engine_new();
+
     WmModule *program = NULL, *other_program = NULL;
     Dylink* process = NULL;
     DylinkOptions options = {NULL, find, NULL, NULL, 16u * 1024u, NULL, NULL, NULL};
     WmStore* plain = wm_store_new(NULL);
     size_t base;
     int ok = 0;
-    check(other && !wm_part_attach_in(other, &g_counted_other.part) && !wm_module_load(&program, NULL, app->bytes, app->size) &&
+    check(other && !wm_part_attach_in(other, &g_counted_other.part) && !wm_part_attach_in(other, &LOOP) && !wm_module_load(&program, NULL, app->bytes, app->size) &&
               !wm_module_load_in(other, &other_program, app->bytes, app->size),
           "dylink_build: the program in each engine");
     base = g_live;
@@ -1545,7 +1489,6 @@ int main(void)
     engines_bytes(&app);
 #endif
     bytes_first(&app);
-    code_images(&app);
     providers();
     /* program_libc.wasm is built only where the WASI SDK is. */
     (void)load("test/program_libc.wasm", &g_libc_app);

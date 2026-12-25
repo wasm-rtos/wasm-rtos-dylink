@@ -2,7 +2,8 @@ name: Check
 
 # dylink.c builds with the interpreter's public header alone, with warnings
 # as errors, by clang and gcc; the test runs it alone and as the kernel's
-# loader, on the kernel and interpreter at their main.
+# loader, in both of the interpreter's loops, on the kernel and interpreter
+# at their main.
 
 permissions:
   contents: read
@@ -24,8 +25,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # A change of the API is checked with the kernel's branch of the same name, when it has one.
       - name: The kernel, its devices and its interpreter
-        run: git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/wasm-rtos/wasm-rtos "$RUNNER_TEMP/wasm-rtos"
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          clone() { git clone --depth 1 --recurse-submodules --shallow-submodules "$@" https://github.com/wasm-rtos/wasm-rtos "$RUNNER_TEMP/wasm-rtos"; }
+          clone --branch "$BRANCH" 2>/dev/null || clone
+          git -C "$RUNNER_TEMP/wasm-rtos" submodule status
 
       - name: Build alone
         run: |

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **The test runs in both of the interpreter's loops** (wasm-rtos-vm
+  decision 73). Nothing changes in the linker itself: it links modules of
+  either loop. The check of code images went with them (the kernel's
+  decision 29).
+
 - **Kinds' initializers are designated** (`.name =`, `.attach =`), so a
   field the engine adds to `WmPartKind` at the end (its methods,
   wasm-rtos-vm decision 68) needs no change here.
